@@ -65,6 +65,12 @@ If you prefer smaller, single-purpose nodes instead of the large all-in-one `WD 
 IMAGE ─► [WD Tagger] ──(WD_TAGGER_DATA)──► [WD Tagger Filter] ──(WD_TAGGER_DATA)──► [WD Tagger CAM Inspector] ──(WD_TAGGER_DATA)──► [WD Tagger CAM Mask & Overlay]
 ```
 
+![Modular WD Tagger CAM Workflow](docs/screenshots/modular-workflow.png)
+
+| `WD Tagger CAM Inspector` (Modular Node) | `WD Tagger CAM Mask & Overlay` (`overlay_image` & `mask`) |
+| :---: | :---: |
+| ![Modular WD Tagger CAM Inspector Node](docs/screenshots/modular-inspector-node.png) | ![WD Tagger CAM Mask and Overlay Outputs](docs/screenshots/modular-mask-overlay.png) |
+
 | Node | Purpose | Key Inputs | Outputs |
 | :--- | :--- | :--- | :--- |
 | **WD Tagger** (`WDTaggerAnalyze`) | Runs WD Tagger v3 inference & CAM extraction | `image`, `model`, thresholds, `replace_underscores`, `include_characters`, `ignore_tags` | `tagger_data` (`WD_TAGGER_DATA`), `tags`, `rating` |
