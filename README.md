@@ -4,9 +4,9 @@ An interactive **WD Tagger v3** custom node for **ComfyUI** featuring pure-PyTor
 
 ## Screenshots
 
-| Inline `WD Tagger CAM` Node | Fullscreen CAM Inspector (`Region + Box`) | Point Inspection HUD & Thermal Heatmap |
+| Inline `WD Tagger CAM` Node | Fullscreen CAM Inspector (`Region + Box` & Group Chips) | Point Inspection HUD & Thermal Heatmap |
 | :---: | :---: | :---: |
-| ![Inline WD Tagger CAM Node](docs/screenshots/wd-tagger-node.png) | ![Fullscreen CAM Inspector with pinned regions](docs/screenshots/inspector-regions.png) | ![Point-in-image inspection HUD with thermal heatmap](docs/screenshots/inspector-point-hud.png) |
+| ![Inline WD Tagger CAM Node](docs/screenshots/wd-tagger-node.png) | ![Fullscreen CAM Inspector with pinned regions and semantic group chips](docs/screenshots/inspector-regions.png) | ![Point-in-image inspection HUD with thermal heatmap](docs/screenshots/inspector-point-hud.png) |
 
 ## Features
 
@@ -18,10 +18,10 @@ An interactive **WD Tagger v3** custom node for **ComfyUI** featuring pure-PyTor
   - Upload, drag-and-drop, or paste (`Ctrl+V`) images directly inside the node or connect an upstream `IMAGE`.
   - **Spatial Overlays**: `both` (region tint + contour + box), `tint`, `boxes`, `heatmap_box` (thermal Turbo colormap + box), `heatmap`, `all_boxes` (top 10 localized regions), or `none`.
   - **Point Inspection**: Hover or click anywhere on the image inside the Inspector modal to see which tags activate at that exact point (with reticle + floating HUD).
-  - **Interactive Tag Curation**: Filter by search or category (`All`, `General`, `Character`, `Most localized`), toggle tags on/off, pin/unpin regions (`●`/`○`), copy tags, or export `.txt`.
+  - **Interactive Tag Curation**: Filter by search, category (`All`, `General`, `Character`, `Most localized`), or semantic tag-group chips (`Subject`, `Appearance`, `Expression`, `Pose`, `Clothing`, `Camera`, `Background`, `Style`, `Character`, `Other`) with 1-click curation presets (`Swap Char`, `Pose + Scene`, `No Appearance`), toggle tags on/off, pin/unpin regions (`●`/`○`), copy tags, or export `.txt`.
   - **In-UI Model Downloader**: Download models directly to `ComfyUI/models/taggers/<model_key>/` with resume support and progress bar.
 - **Modular Nodes + All-in-One Node**:
-  - Use the 4 lightweight modular nodes connected via `WD_TAGGER_DATA` (`WD Tagger` → `WD Tagger Filter` → `WD Tagger CAM Inspector` → `WD Tagger CAM Mask & Overlay`), or keep using the all-in-one `WD Tagger CAM` node.
+  - Use the lightweight modular nodes connected via `WD_TAGGER_DATA` (`WD Tagger` → `WD Tagger Filter` → `WD Tagger Category Split & Filter` → `WD Tagger CAM Inspector` → `WD Tagger CAM Mask & Overlay`), or keep using the all-in-one `WD Tagger CAM` node.
 - **Ignore vs. Exclude Tags**:
   - `ignore_tags` (multiline, comma- or newline-separated): completely drops matching tags from `active_tags`, `inactive_tags`, UI tag pills/list/point-inspection, and CAM mask/overlay selection.
   - `exclude_tags`: moves matching tags from `active_tags` into `inactive_tags` (useful for negative prompts).
@@ -62,20 +62,21 @@ You can download models directly from the **WD Tagger CAM Inspector** modal or l
 If you prefer smaller, single-purpose nodes instead of the large all-in-one `WD Tagger CAM` node, wire the modular nodes together using the `WD_TAGGER_DATA` socket (inference runs once and is shared downstream):
 
 ```text
-IMAGE ─► [WD Tagger] ──(WD_TAGGER_DATA)──► [WD Tagger Filter] ──(WD_TAGGER_DATA)──► [WD Tagger CAM Inspector] ──(WD_TAGGER_DATA)──► [WD Tagger CAM Mask & Overlay]
+IMAGE ─► [WD Tagger] ──(WD_TAGGER_DATA)──► [WD Tagger Filter] ──(WD_TAGGER_DATA)──► [WD Tagger Category Split & Filter] ──(WD_TAGGER_DATA)──► [WD Tagger CAM Inspector] ──(WD_TAGGER_DATA)──► [WD Tagger CAM Mask & Overlay]
 ```
 
 ![Modular WD Tagger CAM Workflow](docs/screenshots/modular-workflow.png)
 
-| `WD Tagger CAM Inspector` (Modular Node) | `WD Tagger CAM Mask & Overlay` (`overlay_image` & `mask`) |
-| :---: | :---: |
-| ![Modular WD Tagger CAM Inspector Node](docs/screenshots/modular-inspector-node.png) | ![WD Tagger CAM Mask and Overlay Outputs](docs/screenshots/modular-mask-overlay.png) |
+| `WD Tagger Category Split & Filter` | `WD Tagger CAM Inspector` (Modular Node) | `WD Tagger CAM Mask & Overlay` (`overlay_image` & `mask`) |
+| :---: | :---: | :---: |
+| ![Modular WD Tagger Category Split & Filter Node](docs/screenshots/modular-category-split.png) | ![Modular WD Tagger CAM Inspector Node](docs/screenshots/modular-inspector-node.png) | ![WD Tagger CAM Mask and Overlay Outputs](docs/screenshots/modular-mask-overlay.png) |
 
 | Node | Purpose | Key Inputs | Outputs |
 | :--- | :--- | :--- | :--- |
 | **WD Tagger** (`WDTaggerAnalyze`) | Runs WD Tagger v3 inference & CAM extraction | `image`, `model`, thresholds, `replace_underscores`, `include_characters`, `ignore_tags` | `tagger_data` (`WD_TAGGER_DATA`), `tags`, `rating` |
 | **WD Tagger Filter** (`WDTaggerFilter`) | Applies ignore/exclude lists, affixes, or threshold overrides | `tagger_data`, `ignore_tags`, `exclude_tags`, `prefix`, `suffix`, optional threshold overrides | `tagger_data`, `active_tags`, `inactive_tags` |
-| **WD Tagger CAM Inspector** (`WDTaggerCAMInspector`) | Interactive CAM preview, fullscreen modal, point inspection, and tag toggles/pins (works connected or standalone) | `overlay_mode`, `overlay_opacity`, `tagger_state`, optional `tagger_data` | `tagger_data`, `active_tags`, `inactive_tags`, `pinned_tags` |
+| **WD Tagger Category Split & Filter** (`WDTaggerCategorySplit`) | Separates and filters tags into 8 semantic groups (`subject`, `appearance`, `expression`, `pose`, `clothing`, `camera`, `background`, `style`) plus `character` & `other` | `tagger_data`, `preset` (`custom`, `swap_character`, `pose_and_scene`, `pose_only`, `appearance_only`, `clothing_only`, `background_only`, `all`), per-group `include_*` toggles, `prefix`, `suffix`, `order_by_group`, `unselected_behavior` | `tagger_data`, `selected_tags`, `filtered_out_tags`, plus 10 individual `*_tags` outputs |
+| **WD Tagger CAM Inspector** (`WDTaggerCAMInspector`) | Interactive CAM preview, fullscreen modal, point inspection, semantic group filter chips, and tag toggles/pins (works connected or standalone) | `overlay_mode`, `overlay_opacity`, `tagger_state`, optional `tagger_data` | `tagger_data`, `active_tags`, `inactive_tags`, `pinned_tags` |
 | **WD Tagger CAM Mask & Overlay** (`WDTaggerCAMMaskOverlay`) | Renders spatial CAM mask and overlay image | `tagger_data`, `overlay_mode`, `overlay_opacity`, `mask_tags`, `mask_threshold` | `mask` (`MASK`), `overlay_image` (`IMAGE`) |
 
 ## Node Inputs & Outputs (`WD Tagger CAM` All-in-One)

@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageOps
 import torch
 
-from . import server_routes, tagger_engine
+from . import server_routes, tag_groups, tagger_engine
 
 OVERLAY_MODE_CHOICES = [
     "both",
@@ -782,6 +782,314 @@ class WDTaggerFilterNode:
         )
         eval_out = _evaluate_tagger_data(new_data)
         return new_data, eval_out["active_tags"], eval_out["inactive_tags"]
+
+
+class WDTaggerCategorySplitNode:
+    """Split and filter WD_TAGGER_DATA tags into 8 semantic groups plus character and other."""
+
+    CATEGORY = "WD Tagger CAM"
+    DESCRIPTION = (
+        "Split and filter WD_TAGGER_DATA tags into 8 semantic groups "
+        "(subject, appearance, expression, pose, clothing, camera, background, style) "
+        "plus character and other — ideal for character-swapping and reusable prompt templates."
+    )
+    SEARCH_ALIASES = [
+        "wd tagger category",
+        "category split",
+        "tag groups",
+        "appearance",
+        "pose",
+        "clothing",
+        "swap character",
+        "split tags",
+    ]
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "tagger_data": (
+                    "WD_TAGGER_DATA",
+                    {"tooltip": "Tagging bundle from WD Tagger, Filter, or CAM Inspector."},
+                ),
+                "preset": (
+                    list(tag_groups.CATEGORY_PRESETS.keys()),
+                    {
+                        "default": "custom",
+                        "tooltip": (
+                            "Quick category selection preset. 'custom' uses the individual "
+                            "include_* toggles below; presets like 'swap_character' or "
+                            "'pose_and_scene' override the toggles for selected_tags."
+                        ),
+                    },
+                ),
+                "include_subject": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include subject/count tags (1girl, solo, 1boy, etc.) in selected_tags.",
+                    },
+                ),
+                "include_appearance": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include physical appearance tags (hair, eyes, body, animal ears, etc.) in selected_tags.",
+                    },
+                ),
+                "include_expression": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include facial expression & gaze tags (smile, blush, looking_at_viewer, etc.) in selected_tags.",
+                    },
+                ),
+                "include_pose": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include posture, gesture, and action tags (sitting, standing, holding, etc.) in selected_tags.",
+                    },
+                ),
+                "include_clothing": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include clothing, headwear, footwear, and accessories in selected_tags.",
+                    },
+                ),
+                "include_camera": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include camera framing, angles, and depth tags (upper_body, from_behind, etc.) in selected_tags.",
+                    },
+                ),
+                "include_background": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include background, location, and lighting tags (outdoors, simple_background, etc.) in selected_tags.",
+                    },
+                ),
+                "include_style": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include art style, medium, comic, and meta tags (monochrome, comic, etc.) in selected_tags.",
+                    },
+                ),
+                "include_character": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include named character tags (Danbooru category 4) in selected_tags.",
+                    },
+                ),
+                "include_other": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include uncategorized prop/creature/misc tags in selected_tags.",
+                    },
+                ),
+            },
+            "optional": {
+                "prefix": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional text prepended before selected_tags (e.g. target character trigger or appearance).",
+                    },
+                ),
+                "suffix": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional text appended after selected_tags.",
+                    },
+                ),
+                "order_by_group": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "advanced": True,
+                        "tooltip": "Order selected_tags by semantic group (subject -> appearance -> expression -> pose -> clothing -> camera -> background -> style) instead of confidence score.",
+                    },
+                ),
+                "unselected_behavior": (
+                    ["exclude", "ignore"],
+                    {
+                        "default": "exclude",
+                        "advanced": True,
+                        "tooltip": "How filtered-out categories are stored in output tagger_data: 'exclude' moves them to inactive/excluded tags; 'ignore' hides them completely downstream.",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = (
+        "WD_TAGGER_DATA",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+        "STRING",
+    )
+    RETURN_NAMES = (
+        "tagger_data",
+        "selected_tags",
+        "filtered_out_tags",
+        "subject_tags",
+        "appearance_tags",
+        "expression_tags",
+        "pose_tags",
+        "clothing_tags",
+        "camera_tags",
+        "background_tags",
+        "style_tags",
+        "character_tags",
+        "other_tags",
+    )
+    OUTPUT_TOOLTIPS = (
+        "Updated WD_TAGGER_DATA reflecting filtered-out categories and optional affixes.",
+        "Active tags belonging to the enabled semantic groups (with optional prefix/suffix).",
+        "Active tags filtered out by the current preset/group toggles.",
+        "Subject & count tags (1girl, solo, 1boy, etc.).",
+        "Physical appearance tags (hair, eyes, body, animal features, etc.).",
+        "Facial expression & gaze tags (smile, blush, looking_at_viewer, etc.).",
+        "Posture, gesture, and action tags (sitting, standing, holding, etc.).",
+        "Clothing, headwear, footwear, and accessory tags.",
+        "Camera framing, angle, and depth tags (upper_body, cowboy_shot, from_behind, etc.).",
+        "Background, location, scenery, and lighting tags.",
+        "Style, medium, comic, and meta tags.",
+        "Named character tags (Danbooru category 4).",
+        "Uncategorized prop, creature, or misc tags.",
+    )
+    FUNCTION = "split_and_filter"
+
+    def split_and_filter(
+        self,
+        tagger_data: WDTaggerData | None,
+        preset: str = "custom",
+        include_subject: bool = True,
+        include_appearance: bool = True,
+        include_expression: bool = True,
+        include_pose: bool = True,
+        include_clothing: bool = True,
+        include_camera: bool = True,
+        include_background: bool = True,
+        include_style: bool = True,
+        include_character: bool = True,
+        include_other: bool = True,
+        prefix: str = "",
+        suffix: str = "",
+        order_by_group: bool = False,
+        unselected_behavior: str = "exclude",
+    ) -> tuple[Any, ...]:
+        if tagger_data is None or tagger_data.result is None:
+            empty = WDTaggerData(result=None, pil_image=None)
+            return (empty,) + ("",) * 12
+
+        eval_out = _evaluate_tagger_data(tagger_data)
+        active_preds: list[tagger_engine.TagPrediction] = eval_out["active_preds"]
+        replace_us = bool(tagger_data.replace_underscores)
+
+        toggles = {
+            "subject": bool(include_subject),
+            "appearance": bool(include_appearance),
+            "expression": bool(include_expression),
+            "pose": bool(include_pose),
+            "clothing": bool(include_clothing),
+            "camera": bool(include_camera),
+            "background": bool(include_background),
+            "style": bool(include_style),
+            "character": bool(include_character),
+            "other": bool(include_other),
+        }
+        enabled_groups = tag_groups.resolve_enabled_groups(preset, toggles)
+
+        by_group: dict[str, list[str]] = {key: [] for key in tag_groups.GROUP_KEYS}
+        selected_items: list[tuple[str, tagger_engine.TagPrediction, str]] = []
+        filtered_out_names: list[str] = []
+        filtered_out_keys: set[str] = set()
+
+        for pred in active_preds:
+            grp = tag_groups.classify_tag(pred.raw_name, pred.category)
+            if grp not in by_group:
+                grp = "other"
+            fmt_name = pred.formatted_name(replace_underscores=replace_us)
+            by_group[grp].append(fmt_name)
+
+            if grp in enabled_groups:
+                selected_items.append((grp, pred, fmt_name))
+            else:
+                filtered_out_names.append(fmt_name)
+                raw_k = tagger_engine.normalize_tag_key(pred.raw_name)
+                fmt_k = tagger_engine.normalize_tag_key(
+                    pred.formatted_name(replace_underscores=True)
+                )
+                if raw_k:
+                    filtered_out_keys.add(raw_k)
+                if fmt_k:
+                    filtered_out_keys.add(fmt_k)
+
+        if order_by_group:
+            selected_items.sort(
+                key=lambda item: (tag_groups.GROUP_INDEX.get(item[0], 99), -item[1].score)
+            )
+
+        merged_prefix = _join_affix(tagger_data.prefix, prefix)
+        merged_suffix = _join_affix(tagger_data.suffix, suffix)
+        selected_csv = ", ".join(item[2] for item in selected_items)
+        selected_tags_out = _join_affix(merged_prefix, selected_csv, merged_suffix)
+        filtered_out_out = ", ".join(filtered_out_names)
+
+        if str(unselected_behavior or "exclude") == "ignore":
+            merged_ignored = tagger_data.ignored_tags | frozenset(filtered_out_keys)
+            merged_excluded = tagger_data.excluded_tags
+            filtered_pinned = tuple(
+                k for k in tagger_data.pinned_tags if k not in merged_ignored
+            )
+        else:
+            merged_ignored = tagger_data.ignored_tags
+            merged_excluded = tagger_data.excluded_tags | frozenset(filtered_out_keys)
+            filtered_pinned = tagger_data.pinned_tags
+
+        new_data = replace(
+            tagger_data,
+            ignored_tags=merged_ignored,
+            excluded_tags=merged_excluded,
+            pinned_tags=filtered_pinned,
+            prefix=merged_prefix,
+            suffix=merged_suffix,
+        )
+
+        return (
+            new_data,
+            selected_tags_out,
+            filtered_out_out,
+            ", ".join(by_group["subject"]),
+            ", ".join(by_group["appearance"]),
+            ", ".join(by_group["expression"]),
+            ", ".join(by_group["pose"]),
+            ", ".join(by_group["clothing"]),
+            ", ".join(by_group["camera"]),
+            ", ".join(by_group["background"]),
+            ", ".join(by_group["style"]),
+            ", ".join(by_group["character"]),
+            ", ".join(by_group["other"]),
+        )
 
 
 class WDTaggerCAMInspectorNode:

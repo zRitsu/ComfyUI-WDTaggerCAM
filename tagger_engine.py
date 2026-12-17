@@ -18,6 +18,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from scipy import ndimage
 
+from . import tag_groups
+
 logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent
@@ -1505,6 +1507,7 @@ def serialize_tagging_result(
                 "index": int(pred.index),
                 "raw_name": pred.raw_name,
                 "category": int(pred.category),
+                "group": tag_groups.classify_tag(pred.raw_name, pred.category),
                 "score": round(float(pred.score), 5),
                 "localization_score": round(float(pred.localization_score), 4),
                 "regions": [

@@ -3,8 +3,12 @@ import { api } from "../../scripts/api.js";
 import {
   CATEGORY_FILTERS,
   OVERLAY_MODES,
+  QUICK_GROUP_PRESETS,
+  SEMANTIC_GROUPS,
+  SEMANTIC_GROUP_MAP,
   decodeCams,
   formatTagName,
+  getSemanticGroupInfo,
   normalizeTagKey,
   paintTaggerCanvas,
   parseTagKeySet,
@@ -115,6 +119,8 @@ function createWDTaggerCAMController(node, inputName) {
     syncingWidgets: false,
     upstreamParams: {},
     upstreamIgnoredTags: new Set(),
+    upstreamExcludedTags: new Set(),
+    activeGroupFilter: "all",
     modalEls: null,
     destroyed: false,
   };
@@ -204,6 +210,7 @@ function createWDTaggerCAMController(node, inputName) {
       unchecked_tags: Array.from(state.uncheckedTags),
       pinned_tags: state.pinnedTags,
       upstream_ignored_tags: Array.from(state.upstreamIgnoredTags),
+      upstream_excluded_tags: Array.from(state.upstreamExcludedTags),
       upstream_params: state.upstreamParams,
     });
   }
@@ -231,6 +238,26 @@ function createWDTaggerCAMController(node, inputName) {
     }
     const fmtKey = normalizeTagKey(formatTagName(tag.raw_name, true));
     return Boolean(fmtKey && ignoredKeys.has(fmtKey));
+  }
+
+  function isTagExcludedUpstream(tag) {
+    if (!tag || state.upstreamExcludedTags.size === 0) {
+      return false;
+    }
+    const rawKey = normalizeTagKey(tag.raw_name);
+    if (rawKey && state.upstreamExcludedTags.has(rawKey)) {
+      return true;
+    }
+    const fmtKey = normalizeTagKey(formatTagName(tag.raw_name, true));
+    return Boolean(fmtKey && state.upstreamExcludedTags.has(fmtKey));
+  }
+
+  function isTagDisabled(tag) {
+    if (!tag) {
+      return false;
+    }
+    const rawKey = normalizeTagKey(tag.raw_name);
+    return state.uncheckedTags.has(rawKey) || isTagExcludedUpstream(tag);
   }
 
   function matchesThresholds(t) {
@@ -856,6 +883,12 @@ function createWDTaggerCAMController(node, inputName) {
   }
 
   function toggleTagChecked(pred) {
+    if (isTagExcludedUpstream(pred)) {
+      setRegionInfo(
+        `"${formatTagName(pred.raw_name, true)}" is excluded by an upstream Filter/Category Split node.`,
+      );
+      return;
+    }
     const key = normalizeTagKey(pred.raw_name);
     if (state.uncheckedTags.has(key)) {
       state.uncheckedTags.delete(key);
@@ -864,6 +897,74 @@ function createWDTaggerCAMController(node, inputName) {
     }
     refreshAllUI();
     notifyDirty();
+  }
+
+  function applyGroupEnabledSet(enabledSet, statusLabel) {
+    const active = getActivePredictions();
+    for (const pred of active) {
+      if (isTagExcludedUpstream(pred)) {
+        continue;
+      }
+      const key = normalizeTagKey(pred.raw_name);
+      const grp = getSemanticGroupInfo(pred).key;
+      if (enabledSet.has(grp)) {
+        state.uncheckedTags.delete(key);
+      } else {
+        state.uncheckedTags.add(key);
+      }
+    }
+    refreshAllUI();
+    notifyDirty();
+    if (statusLabel) {
+      setRegionInfo(statusLabel);
+    }
+  }
+
+  function setGroupEnabled(groupKey, enabled) {
+    const active = getActivePredictions();
+    for (const pred of active) {
+      if (isTagExcludedUpstream(pred)) {
+        continue;
+      }
+      if (getSemanticGroupInfo(pred).key !== groupKey) {
+        continue;
+      }
+      const key = normalizeTagKey(pred.raw_name);
+      if (enabled) {
+        state.uncheckedTags.delete(key);
+      } else {
+        state.uncheckedTags.add(key);
+      }
+    }
+    refreshAllUI();
+    notifyDirty();
+    const info = SEMANTIC_GROUP_MAP.get(groupKey);
+    const label = info ? info.label : groupKey;
+    setRegionInfo(`${enabled ? "Enabled" : "Disabled"} all ${label} tags.`);
+  }
+
+  function pinGroupTags(groupKey) {
+    const active = getActivePredictions();
+    let added = 0;
+    for (const pred of active) {
+      if (getSemanticGroupInfo(pred).key !== groupKey) {
+        continue;
+      }
+      const key = normalizeTagKey(pred.raw_name);
+      if (!state.pinnedTags.includes(key)) {
+        state.pinnedTags.push(key);
+        added += 1;
+      }
+    }
+    refreshAllUI();
+    notifyDirty();
+    const info = SEMANTIC_GROUP_MAP.get(groupKey);
+    const label = info ? info.label : groupKey;
+    setRegionInfo(
+      added > 0
+        ? `Pinned ${added} ${label} tag(s) for CAM overlay/mask.`
+        : `All active ${label} tags are already pinned.`,
+    );
   }
 
   function toggleTagPinned(pred) {
@@ -897,8 +998,10 @@ function createWDTaggerCAMController(node, inputName) {
     const list = maxCount > 0 ? activePreds.slice(0, maxCount) : activePreds;
     for (const pred of list) {
       const tier = strengthTierForScore(pred.score);
+      const grpInfo = getSemanticGroupInfo(pred);
       const normKey = normalizeTagKey(pred.raw_name);
-      const isChecked = !state.uncheckedTags.has(normKey);
+      const excludedUpstream = isTagExcludedUpstream(pred);
+      const isChecked = !isTagDisabled(pred);
       const isPinned = state.pinnedTags.includes(normKey);
 
       const pill = document.createElement("button");
@@ -910,7 +1013,9 @@ function createWDTaggerCAMController(node, inputName) {
       pill.style.setProperty("--pill-border", tier.border);
       const disp = formatTagName(pred.raw_name, replaceUs);
       pill.textContent = isPinned ? `● ${disp}` : disp;
-      pill.title = `${disp} (${Math.round(pred.score * 100)}%) - click to ${isChecked ? "disable" : "enable"}`;
+      pill.title = excludedUpstream
+        ? `${disp} [${grpInfo.label}] (${Math.round(pred.score * 100)}%) - Excluded upstream`
+        : `${disp} [${grpInfo.label}] (${Math.round(pred.score * 100)}%) - click to ${isChecked ? "disable" : "enable"}`;
       pill.addEventListener("click", () => toggleTagChecked(pred));
       pill.addEventListener("pointerenter", () => {
         state.hoveredIndex = pred.index;
@@ -929,9 +1034,7 @@ function createWDTaggerCAMController(node, inputName) {
   function renderInlinePills() {
     renderRatingsInto(inlineRatings);
     const active = getActivePredictions();
-    const enabledCount = active.filter(
-      (p) => !state.uncheckedTags.has(normalizeTagKey(p.raw_name)),
-    ).length;
+    const enabledCount = active.filter((p) => !isTagDisabled(p)).length;
     const pinCount = state.pinnedTags.filter((key) => {
       const pred = findTagByNormKey(key);
       return !pred || !isTagIgnored(pred);
@@ -1001,6 +1104,137 @@ function createWDTaggerCAMController(node, inputName) {
     }
   }
 
+  function renderGroupControls() {
+    if (!state.modalEls) {
+      return;
+    }
+    const m = state.modalEls;
+    const active = getActivePredictions();
+    const counts = new Map();
+    for (const pred of active) {
+      const grpKey = getSemanticGroupInfo(pred).key;
+      counts.set(grpKey, (counts.get(grpKey) || 0) + 1);
+    }
+
+    if (
+      state.activeGroupFilter !== "all" &&
+      !SEMANTIC_GROUP_MAP.has(state.activeGroupFilter)
+    ) {
+      state.activeGroupFilter = "all";
+    }
+
+    m.groupBar.innerHTML = "";
+    const allChip = document.createElement("button");
+    allChip.type = "button";
+    const isAll = state.activeGroupFilter === "all";
+    allChip.className = `wdt-group-chip${isAll ? " is-active" : ""}`;
+    allChip.setAttribute("aria-pressed", String(isAll));
+    allChip.textContent = `All (${active.length})`;
+    allChip.addEventListener("click", () => {
+      state.activeGroupFilter = "all";
+      renderGroupControls();
+      refreshTagListOnly();
+    });
+    m.groupBar.appendChild(allChip);
+
+    for (const grp of SEMANTIC_GROUPS) {
+      const count = counts.get(grp.key) || 0;
+      if (count === 0 && state.activeGroupFilter !== grp.key) {
+        continue;
+      }
+      const isSelected = state.activeGroupFilter === grp.key;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `wdt-group-chip${isSelected ? " is-active" : ""}`;
+      chip.setAttribute("aria-pressed", String(isSelected));
+      chip.style.setProperty("--grp-accent", grp.color);
+      chip.style.setProperty("--grp-bg", grp.bg);
+      chip.title = `Filter ${grp.label} tags (${count})`;
+
+      const dot = document.createElement("span");
+      dot.className = "wdt-group-dot";
+      dot.setAttribute("aria-hidden", "true");
+      chip.append(dot, document.createTextNode(`${grp.label} (${count})`));
+      chip.addEventListener("click", () => {
+        state.activeGroupFilter = isSelected ? "all" : grp.key;
+        renderGroupControls();
+        refreshTagListOnly();
+      });
+      m.groupBar.appendChild(chip);
+    }
+
+    m.groupActions.innerHTML = "";
+    const disabledAll = active.length === 0;
+    if (state.activeGroupFilter === "all") {
+      for (const preset of QUICK_GROUP_PRESETS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "wdt-action-btn";
+        btn.textContent = preset.label;
+        btn.title = preset.title;
+        btn.disabled = disabledAll;
+        btn.addEventListener("click", () => {
+          applyGroupEnabledSet(
+            preset.enabledGroups,
+            `Applied preset "${preset.label}" to active tags.`,
+          );
+        });
+        m.groupActions.appendChild(btn);
+      }
+      const btnReset = document.createElement("button");
+      btnReset.type = "button";
+      btnReset.className = "wdt-action-btn";
+      btnReset.textContent = "Reset All";
+      btnReset.title = "Re-enable all unchecked tags";
+      btnReset.disabled = disabledAll || state.uncheckedTags.size === 0;
+      btnReset.addEventListener("click", () => {
+        state.uncheckedTags.clear();
+        refreshAllUI();
+        notifyDirty();
+        setRegionInfo("Re-enabled all unchecked tags.");
+      });
+      m.groupActions.appendChild(btnReset);
+    } else {
+      const grpInfo = SEMANTIC_GROUP_MAP.get(state.activeGroupFilter);
+      const label = grpInfo ? grpInfo.label : state.activeGroupFilter;
+
+      const btnDisable = document.createElement("button");
+      btnDisable.type = "button";
+      btnDisable.className = "wdt-action-btn";
+      btnDisable.textContent = `Disable ${label}`;
+      btnDisable.disabled = disabledAll;
+      btnDisable.addEventListener("click", () => setGroupEnabled(state.activeGroupFilter, false));
+
+      const btnEnable = document.createElement("button");
+      btnEnable.type = "button";
+      btnEnable.className = "wdt-action-btn";
+      btnEnable.textContent = `Enable ${label}`;
+      btnEnable.disabled = disabledAll;
+      btnEnable.addEventListener("click", () => setGroupEnabled(state.activeGroupFilter, true));
+
+      const btnKeepOnly = document.createElement("button");
+      btnKeepOnly.type = "button";
+      btnKeepOnly.className = "wdt-action-btn";
+      btnKeepOnly.textContent = `Keep Only ${label}`;
+      btnKeepOnly.disabled = disabledAll;
+      btnKeepOnly.addEventListener("click", () => {
+        applyGroupEnabledSet(
+          new Set([state.activeGroupFilter]),
+          `Kept only ${label} tags active.`,
+        );
+      });
+
+      const btnPinGroup = document.createElement("button");
+      btnPinGroup.type = "button";
+      btnPinGroup.className = "wdt-action-btn";
+      btnPinGroup.textContent = `Pin ${label}`;
+      btnPinGroup.disabled = disabledAll;
+      btnPinGroup.addEventListener("click", () => pinGroupTags(state.activeGroupFilter));
+
+      m.groupActions.append(btnDisable, btnEnable, btnKeepOnly, btnPinGroup);
+    }
+  }
+
   function refreshTagListOnly() {
     if (!state.modalEls) {
       return;
@@ -1025,6 +1259,12 @@ function createWDTaggerCAMController(node, inputName) {
     } else if (catFilter === "localized") {
       preds.sort(
         (a, b) => b.localization_score - a.localization_score || b.score - a.score,
+      );
+    }
+
+    if (state.activeGroupFilter && state.activeGroupFilter !== "all") {
+      preds = preds.filter(
+        (p) => getSemanticGroupInfo(p).key === state.activeGroupFilter,
       );
     }
 
@@ -1057,23 +1297,27 @@ function createWDTaggerCAMController(node, inputName) {
       }
       shown += 1;
       const tier = strengthTierForScore(pred.score);
+      const grpInfo = getSemanticGroupInfo(pred);
       const normKey = normalizeTagKey(pred.raw_name);
-      const checked = !state.uncheckedTags.has(normKey);
+      const excludedUpstream = isTagExcludedUpstream(pred);
+      const checked = !isTagDisabled(pred);
       const pinned = state.pinnedTags.includes(normKey);
       const pointAct = state.pointFilterHits.get(pred.index);
-      const isChar = CHARACTER_CATEGORIES.has(pred.category);
 
       const row = document.createElement("div");
       row.className = `wdt-tag-row${pinned ? " is-pinned" : ""}${checked ? "" : " is-unchecked"}`;
       row.style.setProperty("--tier-accent", tier.accent);
       row.style.setProperty("--tier-bg", tier.bg);
-      row.title = `${disp} (${pred.raw_name})\nStrength: ${tier.label} - ${(pred.score * 100).toFixed(1)}%\nSpatial focus: ${Math.round(pred.localization_score * 100)}%`;
+      row.title = `${disp} (${pred.raw_name}) · Group: ${grpInfo.label}\nStrength: ${tier.label} - ${(pred.score * 100).toFixed(1)}%\nSpatial focus: ${Math.round(pred.localization_score * 100)}%${excludedUpstream ? "\nExcluded upstream" : ""}`;
 
       const cbBtn = document.createElement("button");
       cbBtn.type = "button";
       cbBtn.className = `wdt-row-check${checked ? " is-checked" : ""}`;
       cbBtn.textContent = checked ? "✓" : "";
-      cbBtn.setAttribute("aria-label", `Toggle ${disp}`);
+      cbBtn.setAttribute(
+        "aria-label",
+        excludedUpstream ? `${disp} (excluded upstream)` : `Toggle ${disp}`,
+      );
       cbBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         toggleTagChecked(pred);
@@ -1090,8 +1334,11 @@ function createWDTaggerCAMController(node, inputName) {
       });
 
       const catBadge = document.createElement("span");
-      catBadge.className = `wdt-cat-badge ${isChar ? "is-char" : "is-gen"}`;
-      catBadge.textContent = isChar ? "Char" : "Gen";
+      catBadge.className = "wdt-cat-badge is-group";
+      catBadge.style.setProperty("--grp-bg", grpInfo.bg);
+      catBadge.style.setProperty("--grp-color", grpInfo.color);
+      catBadge.textContent = grpInfo.shortLabel;
+      catBadge.title = `Group: ${grpInfo.label}`;
 
       const nameEl = document.createElement("span");
       nameEl.className = "wdt-row-name";
@@ -1155,6 +1402,7 @@ function createWDTaggerCAMController(node, inputName) {
     m.chkInspectPoint.checked = state.inspectMode;
 
     renderRatingsInto(m.ratingsRow);
+    renderGroupControls();
     refreshTagListOnly();
     renderPillsInto(m.outputPills);
     updateModelStatusUI();
@@ -1178,7 +1426,7 @@ function createWDTaggerCAMController(node, inputName) {
     const active = getActivePredictions();
     const out = [];
     for (const pred of active) {
-      if (state.uncheckedTags.has(normalizeTagKey(pred.raw_name))) {
+      if (isTagDisabled(pred)) {
         continue;
       }
       out.push(formatTagName(pred.raw_name, replaceUs));
@@ -1687,6 +1935,17 @@ function createWDTaggerCAMController(node, inputName) {
 
     filterRow.append(searchInput, comboCategory, lblTagCount);
 
+    // Semantic group filter chips + quick curation presets
+    const groupBar = document.createElement("div");
+    groupBar.className = "wdt-group-bar";
+    groupBar.setAttribute("role", "group");
+    groupBar.setAttribute("aria-label", "Filter by semantic tag group");
+
+    const groupActions = document.createElement("div");
+    groupActions.className = "wdt-group-actions";
+    groupActions.setAttribute("role", "group");
+    groupActions.setAttribute("aria-label", "Quick group curation actions");
+
     // Tag list
     const tagList = document.createElement("div");
     tagList.className = "wdt-tag-list";
@@ -1761,7 +2020,15 @@ function createWDTaggerCAMController(node, inputName) {
     outputPills.className = "wdt-pills-box";
     outputCard.append(outputHeader, outputPills);
 
-    rightPane.append(threshCard, ratingsCard, filterRow, tagList, outputCard);
+    rightPane.append(
+      threshCard,
+      ratingsCard,
+      filterRow,
+      groupBar,
+      groupActions,
+      tagList,
+      outputCard,
+    );
     body.append(leftPane, rightPane);
 
     // Footer
@@ -1806,6 +2073,8 @@ function createWDTaggerCAMController(node, inputName) {
       ratingsRow,
       searchInput,
       comboCategory,
+      groupBar,
+      groupActions,
       lblTagCount,
       tagList,
       outputPills,
@@ -1858,6 +2127,11 @@ function createWDTaggerCAMController(node, inputName) {
           ? parsed.upstream_ignored_tags.map((t) => normalizeTagKey(t)).filter(Boolean)
           : [],
       );
+      state.upstreamExcludedTags = new Set(
+        Array.isArray(parsed.upstream_excluded_tags)
+          ? parsed.upstream_excluded_tags.map((t) => normalizeTagKey(t)).filter(Boolean)
+          : [],
+      );
       state.upstreamParams =
         parsed.upstream_params && typeof parsed.upstream_params === "object"
           ? { ...parsed.upstream_params }
@@ -1907,6 +2181,11 @@ function createWDTaggerCAMController(node, inputName) {
       state.upstreamIgnoredTags = new Set(
         Array.isArray(info.ignored_tags)
           ? info.ignored_tags.map((t) => normalizeTagKey(t)).filter(Boolean)
+          : [],
+      );
+      state.upstreamExcludedTags = new Set(
+        Array.isArray(info.excluded_tags)
+          ? info.excluded_tags.map((t) => normalizeTagKey(t)).filter(Boolean)
           : [],
       );
       if (info.image_info && info.image_info.filename) {

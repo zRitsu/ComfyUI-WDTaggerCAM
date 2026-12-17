@@ -70,6 +70,78 @@ export const CATEGORY_FILTERS = [
   { key: "localized", label: "Most localized" },
 ];
 
+export const SEMANTIC_GROUPS = [
+  { key: "subject", label: "Subject", shortLabel: "Subj", color: "#38bdf8", bg: "#0c4a6e" },
+  { key: "appearance", label: "Appearance", shortLabel: "App", color: "#f472b6", bg: "#831843" },
+  { key: "expression", label: "Expression", shortLabel: "Expr", color: "#fbbf24", bg: "#78350f" },
+  { key: "pose", label: "Pose", shortLabel: "Pose", color: "#34d399", bg: "#064e3b" },
+  { key: "clothing", label: "Clothing", shortLabel: "Cloth", color: "#c084fc", bg: "#581c87" },
+  { key: "camera", label: "Camera", shortLabel: "Cam", color: "#818cf8", bg: "#312e81" },
+  { key: "background", label: "Background", shortLabel: "Bg", color: "#2dd4bf", bg: "#134e4a" },
+  { key: "style", label: "Style", shortLabel: "Style", color: "#fb923c", bg: "#7c2d12" },
+  { key: "character", label: "Character", shortLabel: "Char", color: "#a78bfa", bg: "#4c1d95" },
+  { key: "other", label: "Other", shortLabel: "Other", color: "#cbd5e1", bg: "#334155" },
+];
+
+export const SEMANTIC_GROUP_MAP = new Map(
+  SEMANTIC_GROUPS.map((g) => [g.key, g]),
+);
+
+export const QUICK_GROUP_PRESETS = [
+  {
+    key: "swap_character",
+    label: "Swap Char",
+    title: "Disable character, appearance, and style tags (keep pose, clothing, expression, camera, background)",
+    enabledGroups: new Set([
+      "subject",
+      "expression",
+      "pose",
+      "clothing",
+      "camera",
+      "background",
+      "other",
+    ]),
+  },
+  {
+    key: "pose_and_scene",
+    label: "Pose + Scene",
+    title: "Keep only subject, expression, pose, camera, and background tags",
+    enabledGroups: new Set([
+      "subject",
+      "expression",
+      "pose",
+      "camera",
+      "background",
+    ]),
+  },
+  {
+    key: "no_appearance",
+    label: "No Appearance",
+    title: "Disable appearance and character tags while keeping everything else",
+    enabledGroups: new Set([
+      "subject",
+      "expression",
+      "pose",
+      "clothing",
+      "camera",
+      "background",
+      "style",
+      "other",
+    ]),
+  },
+];
+
+export function getSemanticGroupInfo(tag) {
+  const key = String(tag?.group || "").trim().toLowerCase();
+  if (key && SEMANTIC_GROUP_MAP.has(key)) {
+    return SEMANTIC_GROUP_MAP.get(key);
+  }
+  if (Number(tag?.category) === 4) {
+    return SEMANTIC_GROUP_MAP.get("character");
+  }
+  return SEMANTIC_GROUP_MAP.get("other");
+}
+
 export const KAOMOJI = new Set([
   "0_0",
   "(o)_(o)",
