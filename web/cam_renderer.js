@@ -123,6 +123,17 @@ export function normalizeTagKey(tag) {
   return String(tag || "").trim().toLowerCase().replaceAll("_", " ");
 }
 
+export function parseTagKeySet(rawText) {
+  const out = new Set();
+  for (const part of String(rawText || "").split(/[,\r\n]+/)) {
+    const key = normalizeTagKey(part);
+    if (key) {
+      out.add(key);
+    }
+  }
+  return out;
+}
+
 export function hexToRgb(hexColor) {
   const raw = String(hexColor || "#22c55e").trim().replace(/^#/, "");
   const full = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw;

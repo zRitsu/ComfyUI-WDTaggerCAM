@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -23,6 +25,76 @@ OVERLAY_MODE_CHOICES = [
     "none",
 ]
 
+_TAG_SPLIT_RE = re.compile(r"[,\r\n]+")
+
+
+@dataclass(frozen=True)
+class WDTaggerData:
+    """Immutable data bundle passed between modular WD Tagger CAM nodes."""
+
+    result: tagger_engine.TaggingResult | None
+    pil_image: Image.Image | None
+    session_id: str = ""
+    image_path: str = ""
+    image_info: dict[str, str] = field(default_factory=dict)
+    image_url: str = ""
+    image_hash: str = ""
+    general_threshold: float = 0.35
+    character_threshold: float = 0.85
+    replace_underscores: bool = True
+    include_characters: bool = True
+    ignored_tags: frozenset[str] = field(default_factory=frozenset)
+    excluded_tags: frozenset[str] = field(default_factory=frozenset)
+    unchecked_tags: frozenset[str] = field(default_factory=frozenset)
+    pinned_tags: tuple[str, ...] = field(default_factory=tuple)
+    prefix: str = ""
+    suffix: str = ""
+
+
+def _parse_tag_keys(raw_text: str) -> set[str]:
+    out: set[str] = set()
+    for part in _TAG_SPLIT_RE.split(str(raw_text or "")):
+        key = tagger_engine.normalize_tag_key(part)
+        if key:
+            out.add(key)
+    return out
+
+
+def _parse_tag_key_list(raw_text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in _TAG_SPLIT_RE.split(str(raw_text or "")):
+        key = tagger_engine.normalize_tag_key(part)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def _parse_csv_tag_keys(raw_csv: str) -> set[str]:
+    return _parse_tag_keys(raw_csv)
+
+
+def _parse_csv_tag_key_list(raw_csv: str) -> list[str]:
+    return _parse_tag_key_list(raw_csv)
+
+
+def _is_tag_in_keyset(
+    pred: tagger_engine.TagPrediction, keyset: set[str] | frozenset[str]
+) -> bool:
+    if not keyset:
+        return False
+    norm_raw = tagger_engine.normalize_tag_key(pred.raw_name)
+    norm_fmt = tagger_engine.normalize_tag_key(
+        pred.formatted_name(replace_underscores=True)
+    )
+    return norm_raw in keyset or norm_fmt in keyset
+
+
+def _join_affix(*parts: str) -> str:
+    cleaned = [str(p or "").strip() for p in parts]
+    return ", ".join(p for p in cleaned if p)
+
 
 def _parse_tagger_state(raw_state: Any) -> dict[str, Any]:
     if isinstance(raw_state, dict):
@@ -35,26 +107,6 @@ def _parse_tagger_state(raw_state: Any) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
-
-
-def _parse_csv_tag_keys(raw_csv: str) -> set[str]:
-    out: set[str] = set()
-    for part in str(raw_csv or "").split(","):
-        key = tagger_engine.normalize_tag_key(part)
-        if key:
-            out.add(key)
-    return out
-
-
-def _parse_csv_tag_key_list(raw_csv: str) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for part in str(raw_csv or "").split(","):
-        key = tagger_engine.normalize_tag_key(part)
-        if key and key not in seen:
-            seen.add(key)
-            out.append(key)
-    return out
 
 
 def _tensor_frame0_to_pil(image_tensor: Any) -> Image.Image | None:
@@ -109,6 +161,882 @@ def _match_predictions_by_keys(
             seen.add(idx)
             matched.append(idx)
     return matched
+
+
+def _resolve_source_image(
+    image: Any, state: dict[str, Any], model_key: str
+) -> tuple[Image.Image | None, str, dict[str, str], str, str, dict[str, Any] | None]:
+    """Resolve source PIL image and optional matching session (connected IMAGE overrides widget)."""
+    pil_image: Image.Image | None = None
+    image_path_str = ""
+    image_info: dict[str, str] = {}
+    image_url = ""
+    image_hash = ""
+    cached_session: dict[str, Any] | None = None
+
+    tensor_pil = _tensor_frame0_to_pil(image)
+    if tensor_pil is not None:
+        pil_image = tensor_pil
+        image_hash = server_routes.compute_image_hash(pil_image)
+        cached_session = server_routes.find_session_by_hash_and_model(
+            image_hash, model_key
+        )
+        if cached_session is not None and cached_session.get("image_url"):
+            image_path_str = str(cached_session.get("image_path") or "")
+            image_info = dict(cached_session.get("image_info") or {})
+            image_url = str(cached_session.get("image_url") or "")
+        else:
+            path, info, url = server_routes.save_temp_preview_image(
+                pil_image, prefix="wd_tagger_input"
+            )
+            image_path_str = str(path)
+            image_info = info
+            image_url = url
+        return pil_image, image_path_str, image_info, image_url, image_hash, cached_session
+
+    state_sid = str(state.get("session_id") or "").strip()
+    sess = server_routes.get_session(state_sid) if state_sid else None
+    if sess is not None:
+        sess_path = Path(str(sess.get("image_path") or ""))
+        if sess_path.is_file():
+            with Image.open(sess_path) as opened:
+                pil_image = ImageOps.exif_transpose(opened).convert("RGB")
+            image_path_str = str(sess_path)
+            image_info = dict(sess.get("image_info") or {})
+            image_url = str(sess.get("image_url") or "")
+            image_hash = str(
+                sess.get("image_hash") or server_routes.compute_image_hash(pil_image)
+            )
+            res = sess.get("result")
+            if res is not None and res.model_key == model_key:
+                cached_session = sess
+
+    if pil_image is None and isinstance(state.get("image"), dict):
+        img_ref = state["image"]
+        fname = str(img_ref.get("filename") or "").strip()
+        sub = str(img_ref.get("subfolder") or "").strip()
+        ftype = str(img_ref.get("type") or "temp").strip()
+        resolved = server_routes.resolve_comfy_image_path(fname, sub, ftype)
+        if resolved is not None:
+            with Image.open(resolved) as opened:
+                pil_image = ImageOps.exif_transpose(opened).convert("RGB")
+            image_path_str = str(resolved)
+            image_info = {
+                "filename": fname,
+                "subfolder": sub,
+                "type": ftype,
+            }
+            sub_q = f"&subfolder={quote(sub)}" if sub else ""
+            image_url = f"/view?filename={quote(fname)}{sub_q}&type={quote(ftype)}"
+            image_hash = server_routes.compute_image_hash(pil_image)
+            cached_session = server_routes.find_session_by_hash_and_model(
+                image_hash, model_key
+            )
+
+    return pil_image, image_path_str, image_info, image_url, image_hash, cached_session
+
+
+def _run_or_reuse_inference(
+    pil_image: Image.Image,
+    *,
+    model_key: str,
+    image_path_str: str,
+    image_info: dict[str, str],
+    image_url: str,
+    image_hash: str,
+    cached_session: dict[str, Any] | None,
+    auto_download: bool,
+    keep_model_loaded: bool,
+) -> tuple[str, tagger_engine.TaggingResult]:
+    """Return cached TaggingResult or run WD Tagger v3 inference and store a session."""
+    if cached_session is not None:
+        return str(cached_session["session_id"]), cached_session["result"]
+
+    if not tagger_engine.is_model_downloaded(model_key):
+        if auto_download:
+            ok = tagger_engine.download_tagger_model(model_key)
+            if not ok:
+                raise RuntimeError(
+                    f"Download of WD Tagger model '{model_key}' did not complete."
+                )
+        else:
+            model_dir = tagger_engine.get_tagger_model_dir(model_key)
+            raise FileNotFoundError(
+                f"WD Tagger model '{model_key}' is not downloaded at {model_dir}. "
+                "Download it from the WD Tagger CAM panel or enable auto_download."
+            )
+
+    result = tagger_engine.tag_image(pil_image, model_key=model_key)
+    session_id, _payload = server_routes.store_session(
+        result,
+        image_path=image_path_str,
+        image_info=image_info,
+        image_url=image_url,
+        image_hash=image_hash,
+    )
+    if not keep_model_loaded:
+        tagger_engine.unload_cached_model()
+    return session_id, result
+
+
+def _extract_state_selections(
+    state: dict[str, Any], image_hash: str
+) -> tuple[bool, frozenset[str], tuple[str, ...]]:
+    """Extract unchecked and pinned normalized tag keys when state matches image_hash."""
+    same_image_state = bool(
+        image_hash and str(state.get("image_hash") or "") == image_hash
+    )
+    if not same_image_state:
+        return False, frozenset(), ()
+
+    unchecked: set[str] = set()
+    if isinstance(state.get("unchecked_tags"), list):
+        for raw_item in state["unchecked_tags"]:
+            key = tagger_engine.normalize_tag_key(str(raw_item))
+            if key:
+                unchecked.add(key)
+
+    pinned: list[str] = []
+    seen_pinned: set[str] = set()
+    if isinstance(state.get("pinned_tags"), list):
+        for raw_item in state["pinned_tags"]:
+            key = tagger_engine.normalize_tag_key(str(raw_item))
+            if key and key not in seen_pinned:
+                seen_pinned.add(key)
+                pinned.append(key)
+
+    return True, frozenset(unchecked), tuple(pinned)
+
+
+def _evaluate_tagger_data(data: WDTaggerData) -> dict[str, Any]:
+    """Compute filtered outputs while completely dropping any tags in data.ignored_tags."""
+    if data.result is None:
+        return {
+            "active_tags": "",
+            "inactive_tags": "",
+            "rating": "",
+            "active_preds": [],
+            "non_ignored_all_preds": [],
+        }
+
+    filtered = data.result.filtered_tags(
+        general_threshold=float(data.general_threshold),
+        character_threshold=float(data.character_threshold),
+        include_characters=bool(data.include_characters),
+    )
+
+    inactive_keyset = data.excluded_tags | data.unchecked_tags
+    active_names: list[str] = []
+    inactive_names: list[str] = []
+    active_preds: list[tagger_engine.TagPrediction] = []
+
+    for pred in filtered:
+        if _is_tag_in_keyset(pred, data.ignored_tags):
+            continue
+        fmt_name = pred.formatted_name(replace_underscores=bool(data.replace_underscores))
+        if _is_tag_in_keyset(pred, inactive_keyset):
+            inactive_names.append(fmt_name)
+        else:
+            active_names.append(fmt_name)
+            active_preds.append(pred)
+
+    active_csv = ", ".join(active_names)
+    active_tags_out = _join_affix(data.prefix, active_csv, data.suffix)
+    inactive_tags_out = ", ".join(inactive_names)
+    rating_out = data.result.ratings[0].raw_name if data.result.ratings else ""
+
+    non_ignored_all_preds = [
+        pred
+        for pred in data.result.all_predictions()
+        if not _is_tag_in_keyset(pred, data.ignored_tags)
+    ]
+
+    return {
+        "active_tags": active_tags_out,
+        "inactive_tags": inactive_tags_out,
+        "rating": rating_out,
+        "active_preds": active_preds,
+        "non_ignored_all_preds": non_ignored_all_preds,
+    }
+
+
+def _format_pinned_tags(
+    data: WDTaggerData, non_ignored_all_preds: list[tagger_engine.TagPrediction]
+) -> str:
+    if not data.pinned_tags:
+        return ""
+    by_norm: dict[str, tagger_engine.TagPrediction] = {}
+    for pred in non_ignored_all_preds:
+        raw_k = tagger_engine.normalize_tag_key(pred.raw_name)
+        fmt_k = tagger_engine.normalize_tag_key(pred.formatted_name(replace_underscores=True))
+        if raw_k and raw_k not in by_norm:
+            by_norm[raw_k] = pred
+        if fmt_k and fmt_k not in by_norm:
+            by_norm[fmt_k] = pred
+
+    formatted: list[str] = []
+    for key in data.pinned_tags:
+        if key in data.ignored_tags:
+            continue
+        pred = by_norm.get(key)
+        if pred is not None:
+            formatted.append(
+                pred.formatted_name(replace_underscores=bool(data.replace_underscores))
+            )
+        else:
+            formatted.append(
+                tagger_engine.format_tag_name(
+                    key, replace_underscores=bool(data.replace_underscores)
+                )
+            )
+    return ", ".join(formatted)
+
+
+def _render_mask_and_overlay(
+    data: WDTaggerData | None,
+    *,
+    overlay_mode: str = "both",
+    overlay_opacity: float = 0.60,
+    mask_tags: str = "",
+    mask_threshold: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if data is None or data.result is None or data.pil_image is None:
+        empty_mask = torch.zeros((1, 64, 64), dtype=torch.float32)
+        empty_img = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+        return empty_mask, empty_img
+
+    eval_out = _evaluate_tagger_data(data)
+    active_preds: list[tagger_engine.TagPrediction] = eval_out["active_preds"]
+    non_ignored_all_preds: list[tagger_engine.TagPrediction] = eval_out[
+        "non_ignored_all_preds"
+    ]
+
+    explicit_mask_keys = [
+        k for k in _parse_tag_key_list(mask_tags) if k not in data.ignored_tags
+    ]
+    pinned_keys = [k for k in data.pinned_tags if k not in data.ignored_tags]
+
+    mask_indices: list[int] = []
+    if explicit_mask_keys:
+        mask_indices = _match_predictions_by_keys(
+            non_ignored_all_preds, explicit_mask_keys
+        )
+    elif pinned_keys:
+        mask_indices = _match_predictions_by_keys(non_ignored_all_preds, pinned_keys)
+
+    used_target_selection = bool(mask_indices)
+    if not mask_indices:
+        ranked_active = sorted(
+            active_preds,
+            key=lambda p: (p.localization_score, p.score),
+            reverse=True,
+        )
+        mask_indices = [ranked_active[0].index] if ranked_active else []
+
+    if overlay_mode == "all_boxes":
+        ranked_active = sorted(
+            active_preds,
+            key=lambda p: (p.localization_score, p.score),
+            reverse=True,
+        )
+        overlay_indices = [p.index for p in ranked_active[:10]]
+    elif used_target_selection:
+        overlay_indices = list(mask_indices)
+    else:
+        ranked_active = sorted(
+            active_preds,
+            key=lambda p: (p.localization_score, p.score),
+            reverse=True,
+        )
+        overlay_indices = [p.index for p in ranked_active[:5]]
+
+    mask_np = tagger_engine.build_combined_mask(
+        data.result, mask_indices, threshold=float(mask_threshold)
+    )
+    mask_tensor = torch.from_numpy(mask_np).unsqueeze(0).to(torch.float32)
+
+    overlay_pil = tagger_engine.render_overlay_image(
+        data.pil_image,
+        data.result,
+        overlay_indices,
+        overlay_mode=str(overlay_mode or "both"),
+        opacity=float(overlay_opacity),
+        replace_underscores=bool(data.replace_underscores),
+    )
+    overlay_tensor = _pil_to_tensor(overlay_pil)
+    return mask_tensor, overlay_tensor
+
+
+def _build_ui_payload(data: WDTaggerData, rating_out: str) -> dict[str, Any]:
+    assert data.result is not None
+    return {
+        "session_id": data.session_id,
+        "image_url": data.image_url,
+        "image_info": dict(data.image_info),
+        "image_hash": data.image_hash,
+        "model_key": data.result.model_key,
+        "elapsed_ms": round(float(data.result.elapsed_ms), 1),
+        "top_rating": rating_out,
+        "general_threshold": float(data.general_threshold),
+        "character_threshold": float(data.character_threshold),
+        "replace_underscores": bool(data.replace_underscores),
+        "include_characters": bool(data.include_characters),
+        "ignored_tags": sorted(data.ignored_tags),
+        "excluded_tags": sorted(data.excluded_tags),
+    }
+
+
+class WDTaggerAnalyzeNode:
+    """Run WD Tagger v3 inference on an image and output reusable WD_TAGGER_DATA plus tags."""
+
+    CATEGORY = "WD Tagger CAM"
+    DESCRIPTION = (
+        "Run WD Tagger v3 inference with spatial CAM extraction and output a lightweight "
+        "WD_TAGGER_DATA bundle alongside formatted tags and content rating."
+    )
+    SEARCH_ALIASES = ["wd tagger", "tagger", "danbooru", "booru", "image tags"]
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "image": (
+                    "IMAGE",
+                    {"tooltip": "Input image to analyze with WD Tagger v3."},
+                ),
+                "model": (
+                    list(tagger_engine.TAGGER_MODELS.keys()),
+                    {
+                        "default": tagger_engine.DEFAULT_TAGGER_MODEL,
+                        "tooltip": "WD Tagger v3 backbone used for tagging and spatial CAM extraction.",
+                    },
+                ),
+                "general_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.35,
+                        "min": 0.10,
+                        "max": 0.95,
+                        "step": 0.01,
+                        "tooltip": "Minimum confidence score for general Danbooru tags.",
+                    },
+                ),
+                "character_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.85,
+                        "min": 0.10,
+                        "max": 0.98,
+                        "step": 0.01,
+                        "tooltip": "Minimum confidence score for character tags.",
+                    },
+                ),
+                "replace_underscores": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Replace underscores with spaces in output tags (preserving kaomoji).",
+                    },
+                ),
+                "include_characters": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Include character tags above character_threshold in outputs.",
+                    },
+                ),
+            },
+            "optional": {
+                "ignore_tags": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "placeholder": "Tags to ignore (comma or newline separated)",
+                        "tooltip": "Comma- or newline-separated tags completely ignored from outputs, UI, and CAM.",
+                    },
+                ),
+                "auto_download": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "Automatically download missing WD Tagger v3 weights into models/taggers/ on execution.",
+                    },
+                ),
+                "keep_model_loaded": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "Keep model weights cached in memory between executions.",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("WD_TAGGER_DATA", "STRING", "STRING")
+    RETURN_NAMES = ("tagger_data", "tags", "rating")
+    OUTPUT_TOOLTIPS = (
+        "Analyzed tagging & CAM bundle for WD Tagger Filter, CAM Inspector, and CAM Mask & Overlay.",
+        "Active tags after thresholds and ignore_tags filtering.",
+        "Top predicted content rating (general, sensitive, questionable, or explicit).",
+    )
+    FUNCTION = "analyze"
+
+    def analyze(
+        self,
+        image: Any,
+        model: str = tagger_engine.DEFAULT_TAGGER_MODEL,
+        general_threshold: float = 0.35,
+        character_threshold: float = 0.85,
+        replace_underscores: bool = True,
+        include_characters: bool = True,
+        ignore_tags: str = "",
+        auto_download: bool = True,
+        keep_model_loaded: bool = True,
+    ) -> tuple[WDTaggerData, str, str]:
+        spec = tagger_engine.get_tagger_model_spec(model)
+        model_key = spec["key"]
+
+        (
+            pil_image,
+            image_path_str,
+            image_info,
+            image_url,
+            image_hash,
+            cached_session,
+        ) = _resolve_source_image(image, {}, model_key)
+
+        if pil_image is None:
+            return WDTaggerData(result=None, pil_image=None), "", ""
+
+        session_id, result = _run_or_reuse_inference(
+            pil_image,
+            model_key=model_key,
+            image_path_str=image_path_str,
+            image_info=image_info,
+            image_url=image_url,
+            image_hash=image_hash,
+            cached_session=cached_session,
+            auto_download=bool(auto_download),
+            keep_model_loaded=bool(keep_model_loaded),
+        )
+
+        data = WDTaggerData(
+            result=result,
+            pil_image=pil_image,
+            session_id=session_id,
+            image_path=image_path_str,
+            image_info=image_info,
+            image_url=image_url,
+            image_hash=image_hash,
+            general_threshold=float(general_threshold),
+            character_threshold=float(character_threshold),
+            replace_underscores=bool(replace_underscores),
+            include_characters=bool(include_characters),
+            ignored_tags=frozenset(_parse_tag_keys(ignore_tags)),
+        )
+        eval_out = _evaluate_tagger_data(data)
+        return data, eval_out["active_tags"], eval_out["rating"]
+
+
+class WDTaggerFilterNode:
+    """Filter, ignore, exclude, and wrap WD_TAGGER_DATA tags with prefix/suffix."""
+
+    CATEGORY = "WD Tagger CAM"
+    DESCRIPTION = (
+        "Filter WD_TAGGER_DATA with ignore_tags (completely removed), exclude_tags "
+        "(moved to inactive_tags), optional prefix/suffix, and optional threshold overrides."
+    )
+    SEARCH_ALIASES = ["wd tagger filter", "ignore tags", "exclude tags", "tag filter"]
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "tagger_data": (
+                    "WD_TAGGER_DATA",
+                    {"tooltip": "Tagging bundle from WD Tagger or WD Tagger CAM Inspector."},
+                ),
+            },
+            "optional": {
+                "ignore_tags": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "placeholder": "Tags to ignore (comma or newline separated)",
+                        "tooltip": "Comma- or newline-separated tags completely removed from active_tags, inactive_tags, UI, and CAM.",
+                    },
+                ),
+                "exclude_tags": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "placeholder": "Tags to move to inactive_tags (comma or newline separated)",
+                        "tooltip": "Comma- or newline-separated tags moved from active_tags into inactive_tags.",
+                    },
+                ),
+                "prefix": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional text prepended before active_tags.",
+                    },
+                ),
+                "suffix": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional text appended after active_tags.",
+                    },
+                ),
+                "override_thresholds": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "advanced": True,
+                        "tooltip": "When enabled, override general_threshold and character_threshold from upstream.",
+                    },
+                ),
+                "general_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.35,
+                        "min": 0.10,
+                        "max": 0.95,
+                        "step": 0.01,
+                        "advanced": True,
+                        "tooltip": "Override minimum confidence score for general tags when override_thresholds is enabled.",
+                    },
+                ),
+                "character_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.85,
+                        "min": 0.10,
+                        "max": 0.98,
+                        "step": 0.01,
+                        "advanced": True,
+                        "tooltip": "Override minimum confidence score for character tags when override_thresholds is enabled.",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("WD_TAGGER_DATA", "STRING", "STRING")
+    RETURN_NAMES = ("tagger_data", "active_tags", "inactive_tags")
+    OUTPUT_TOOLTIPS = (
+        "Updated WD_TAGGER_DATA bundle with accumulated ignores, exclusions, and affixes.",
+        "Active tags after thresholds, ignores, exclusions, and interactive toggles.",
+        "Excluded or unchecked tags (useful for negative prompts; excludes ignored tags).",
+    )
+    FUNCTION = "filter_tags"
+
+    def filter_tags(
+        self,
+        tagger_data: WDTaggerData | None,
+        ignore_tags: str = "",
+        exclude_tags: str = "",
+        prefix: str = "",
+        suffix: str = "",
+        override_thresholds: bool = False,
+        general_threshold: float = 0.35,
+        character_threshold: float = 0.85,
+    ) -> tuple[WDTaggerData, str, str]:
+        if tagger_data is None:
+            empty = WDTaggerData(result=None, pil_image=None)
+            return empty, "", ""
+
+        merged_ignored = tagger_data.ignored_tags | frozenset(_parse_tag_keys(ignore_tags))
+        merged_excluded = tagger_data.excluded_tags | frozenset(
+            _parse_tag_keys(exclude_tags)
+        )
+        filtered_pinned = tuple(
+            k for k in tagger_data.pinned_tags if k not in merged_ignored
+        )
+
+        new_data = replace(
+            tagger_data,
+            ignored_tags=merged_ignored,
+            excluded_tags=merged_excluded,
+            pinned_tags=filtered_pinned,
+            prefix=_join_affix(tagger_data.prefix, prefix),
+            suffix=_join_affix(tagger_data.suffix, suffix),
+            general_threshold=(
+                float(general_threshold)
+                if override_thresholds
+                else tagger_data.general_threshold
+            ),
+            character_threshold=(
+                float(character_threshold)
+                if override_thresholds
+                else tagger_data.character_threshold
+            ),
+        )
+        eval_out = _evaluate_tagger_data(new_data)
+        return new_data, eval_out["active_tags"], eval_out["inactive_tags"]
+
+
+class WDTaggerCAMInspectorNode:
+    """Interactive CAM Inspector widget node (works connected to WD_TAGGER_DATA or standalone)."""
+
+    CATEGORY = "WD Tagger CAM"
+    DESCRIPTION = (
+        "Interactive spatial CAM Inspector with inline preview, fullscreen modal, "
+        "point inspection, tag toggles, and region pinning."
+    )
+    SEARCH_ALIASES = ["wd tagger cam inspector", "cam inspector", "inspect cam"]
+    OUTPUT_NODE = True
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "overlay_mode": (
+                    OVERLAY_MODE_CHOICES,
+                    {
+                        "default": "both",
+                        "tooltip": "Spatial visualization style rendered inside the inline preview and CAM inspector.",
+                    },
+                ),
+                "overlay_opacity": (
+                    "FLOAT",
+                    {
+                        "default": 0.60,
+                        "min": 0.05,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Opacity of spatial CAM region tints and thermal heatmaps.",
+                    },
+                ),
+                "tagger_state": (
+                    "STRING",
+                    {
+                        "default": "{}",
+                        "multiline": True,
+                        "widgetType": "WD_TAGGER_CAM_WIDGET",
+                        "tooltip": "Interactive CAM preview, tag toggles, and pinned regions state.",
+                    },
+                ),
+            },
+            "optional": {
+                "tagger_data": (
+                    "WD_TAGGER_DATA",
+                    {
+                        "tooltip": "Optional WD_TAGGER_DATA from WD Tagger or WD Tagger Filter. Leave unconnected to upload/paste directly.",
+                    },
+                ),
+                "model": (
+                    list(tagger_engine.TAGGER_MODELS.keys()),
+                    {
+                        "default": tagger_engine.DEFAULT_TAGGER_MODEL,
+                        "advanced": True,
+                        "tooltip": "WD Tagger v3 backbone used when running standalone without upstream tagger_data.",
+                    },
+                ),
+                "auto_download": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "Automatically download missing WD Tagger v3 weights in standalone mode.",
+                    },
+                ),
+                "keep_model_loaded": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "Keep model weights cached in memory between standalone executions.",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("WD_TAGGER_DATA", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("tagger_data", "active_tags", "inactive_tags", "pinned_tags")
+    OUTPUT_TOOLTIPS = (
+        "Updated WD_TAGGER_DATA carrying interactive unchecked and pinned tag selections.",
+        "Active tags after thresholds, ignores, exclusions, and interactive toggles.",
+        "Excluded or unchecked tags (useful for negative prompts).",
+        "Comma-separated pinned tag names from the CAM inspector.",
+    )
+    FUNCTION = "inspect"
+
+    def inspect(
+        self,
+        overlay_mode: str = "both",
+        overlay_opacity: float = 0.60,
+        tagger_state: str = "{}",
+        tagger_data: WDTaggerData | None = None,
+        model: str = tagger_engine.DEFAULT_TAGGER_MODEL,
+        auto_download: bool = True,
+        keep_model_loaded: bool = True,
+    ) -> dict[str, Any]:
+        del overlay_mode, overlay_opacity  # Used live by the frontend CAM widget.
+        state = _parse_tagger_state(tagger_state)
+
+        if tagger_data is not None and tagger_data.result is not None:
+            same_image_state, unchecked_keys, state_pinned = _extract_state_selections(
+                state, tagger_data.image_hash
+            )
+            raw_pinned = state_pinned if same_image_state else tagger_data.pinned_tags
+            filtered_pinned = tuple(
+                k for k in raw_pinned if k not in tagger_data.ignored_tags
+            )
+            new_data = replace(
+                tagger_data,
+                unchecked_tags=tagger_data.unchecked_tags | unchecked_keys,
+                pinned_tags=filtered_pinned,
+            )
+        else:
+            spec = tagger_engine.get_tagger_model_spec(model)
+            model_key = spec["key"]
+            (
+                pil_image,
+                image_path_str,
+                image_info,
+                image_url,
+                image_hash,
+                cached_session,
+            ) = _resolve_source_image(None, state, model_key)
+
+            if pil_image is None:
+                empty_data = WDTaggerData(result=None, pil_image=None)
+                return {
+                    "ui": {"wd_tagger_cam": [{"empty": True}]},
+                    "result": (empty_data, "", "", ""),
+                }
+
+            session_id, result = _run_or_reuse_inference(
+                pil_image,
+                model_key=model_key,
+                image_path_str=image_path_str,
+                image_info=image_info,
+                image_url=image_url,
+                image_hash=image_hash,
+                cached_session=cached_session,
+                auto_download=bool(auto_download),
+                keep_model_loaded=bool(keep_model_loaded),
+            )
+            _same, unchecked_keys, pinned_keys = _extract_state_selections(
+                state, image_hash
+            )
+            new_data = WDTaggerData(
+                result=result,
+                pil_image=pil_image,
+                session_id=session_id,
+                image_path=image_path_str,
+                image_info=image_info,
+                image_url=image_url,
+                image_hash=image_hash,
+                unchecked_tags=unchecked_keys,
+                pinned_tags=pinned_keys,
+            )
+
+        eval_out = _evaluate_tagger_data(new_data)
+        pinned_out = _format_pinned_tags(new_data, eval_out["non_ignored_all_preds"])
+        ui_payload = _build_ui_payload(new_data, eval_out["rating"])
+        return {
+            "ui": {"wd_tagger_cam": [ui_payload]},
+            "result": (
+                new_data,
+                eval_out["active_tags"],
+                eval_out["inactive_tags"],
+                pinned_out,
+            ),
+        }
+
+
+class WDTaggerCAMMaskOverlayNode:
+    """Render spatial CAM MASK and overlay IMAGE from WD_TAGGER_DATA."""
+
+    CATEGORY = "WD Tagger CAM"
+    DESCRIPTION = (
+        "Generate a spatial CAM MASK and composited overlay IMAGE from WD_TAGGER_DATA "
+        "using mask_tags, pinned tags, or the top localized active tag."
+    )
+    SEARCH_ALIASES = ["wd tagger cam mask", "cam mask", "cam overlay", "heatmap mask"]
+    OUTPUT_NODE = False
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "tagger_data": (
+                    "WD_TAGGER_DATA",
+                    {"tooltip": "Tagging & CAM bundle from WD Tagger, Filter, or CAM Inspector."},
+                ),
+                "overlay_mode": (
+                    OVERLAY_MODE_CHOICES,
+                    {
+                        "default": "both",
+                        "tooltip": "Spatial visualization style rendered onto overlay_image.",
+                    },
+                ),
+                "overlay_opacity": (
+                    "FLOAT",
+                    {
+                        "default": 0.60,
+                        "min": 0.05,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Opacity of spatial CAM region tints and thermal heatmaps.",
+                    },
+                ),
+            },
+            "optional": {
+                "mask_tags": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Optional comma- or newline-separated tag names whose CAM heatmaps generate the output mask.",
+                    },
+                ),
+                "mask_threshold": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": "If > 0, binarize output mask at this CAM activation threshold.",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MASK", "IMAGE")
+    RETURN_NAMES = ("mask", "overlay_image")
+    OUTPUT_TOOLTIPS = (
+        "Combined spatial CAM mask for mask_tags, pinned tags, or the top localized active tag.",
+        "Input image composited with spatial CAM heatmaps, region boxes, and labels.",
+    )
+    FUNCTION = "render"
+
+    def render(
+        self,
+        tagger_data: WDTaggerData | None,
+        overlay_mode: str = "both",
+        overlay_opacity: float = 0.60,
+        mask_tags: str = "",
+        mask_threshold: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _render_mask_and_overlay(
+            tagger_data,
+            overlay_mode=overlay_mode,
+            overlay_opacity=overlay_opacity,
+            mask_tags=mask_tags,
+            mask_threshold=mask_threshold,
+        )
 
 
 class WDTaggerCAMNode:
@@ -229,7 +1157,7 @@ class WDTaggerCAMNode:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Comma-separated tags to exclude from active_tags (moved to inactive_tags).",
+                        "tooltip": "Comma- or newline-separated tags to exclude from active_tags (moved to inactive_tags).",
                     },
                 ),
                 "mask_tags": (
@@ -237,7 +1165,7 @@ class WDTaggerCAMNode:
                     {
                         "default": "",
                         "multiline": False,
-                        "tooltip": "Optional comma-separated tag names whose CAM heatmaps generate the output mask (defaults to pinned tags or top localized tag).",
+                        "tooltip": "Optional comma- or newline-separated tag names whose CAM heatmaps generate the output mask (defaults to pinned tags or top localized tag).",
                     },
                 ),
                 "mask_threshold": (
@@ -267,13 +1195,22 @@ class WDTaggerCAMNode:
                         "tooltip": "Keep model weights cached in memory between executions.",
                     },
                 ),
+                "ignore_tags": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "placeholder": "Tags to ignore (comma or newline separated)",
+                        "tooltip": "Comma- or newline-separated tags completely ignored from active_tags, inactive_tags, UI, and CAM outputs.",
+                    },
+                ),
             },
         }
 
     RETURN_TYPES = ("STRING", "STRING", "STRING", "MASK", "IMAGE")
     RETURN_NAMES = ("active_tags", "inactive_tags", "rating", "mask", "overlay_image")
     OUTPUT_TOOLTIPS = (
-        "Active tags after thresholds, exclusions, and interactive toggles (with optional prefix/suffix).",
+        "Active tags after thresholds, ignores, exclusions, and interactive toggles (with optional prefix/suffix).",
         "Filtered-out or unchecked tags (useful for negative prompts).",
         "Top predicted content rating (general, sensitive, questionable, or explicit).",
         "Combined spatial CAM mask for mask_tags, pinned tags, or the top localized active tag.",
@@ -299,79 +1236,20 @@ class WDTaggerCAMNode:
         mask_threshold: float = 0.0,
         auto_download: bool = True,
         keep_model_loaded: bool = True,
+        ignore_tags: str = "",
     ) -> dict[str, Any]:
         spec = tagger_engine.get_tagger_model_spec(model)
         model_key = spec["key"]
         state = _parse_tagger_state(tagger_state)
 
-        pil_image: Image.Image | None = None
-        image_path_str = ""
-        image_info: dict[str, str] = {}
-        image_url = ""
-        image_hash = ""
-        cached_session: dict[str, Any] | None = None
-
-        # 1) Resolve source image (connected IMAGE overrides widget-stored image)
-        tensor_pil = _tensor_frame0_to_pil(image)
-        if tensor_pil is not None:
-            pil_image = tensor_pil
-            image_hash = server_routes.compute_image_hash(pil_image)
-            cached_session = server_routes.find_session_by_hash_and_model(
-                image_hash, model_key
-            )
-            if cached_session is not None and cached_session.get("image_url"):
-                image_path_str = str(cached_session.get("image_path") or "")
-                image_info = dict(cached_session.get("image_info") or {})
-                image_url = str(cached_session.get("image_url") or "")
-            else:
-                path, info, url = server_routes.save_temp_preview_image(
-                    pil_image, prefix="wd_tagger_input"
-                )
-                image_path_str = str(path)
-                image_info = info
-                image_url = url
-        else:
-            state_sid = str(state.get("session_id") or "").strip()
-            sess = server_routes.get_session(state_sid) if state_sid else None
-            if sess is not None:
-                sess_path = Path(str(sess.get("image_path") or ""))
-                if sess_path.is_file():
-                    with Image.open(sess_path) as opened:
-                        pil_image = ImageOps.exif_transpose(opened).convert("RGB")
-                    image_path_str = str(sess_path)
-                    image_info = dict(sess.get("image_info") or {})
-                    image_url = str(sess.get("image_url") or "")
-                    image_hash = str(
-                        sess.get("image_hash")
-                        or server_routes.compute_image_hash(pil_image)
-                    )
-                    res = sess.get("result")
-                    if res is not None and res.model_key == model_key:
-                        cached_session = sess
-
-            if pil_image is None and isinstance(state.get("image"), dict):
-                img_ref = state["image"]
-                fname = str(img_ref.get("filename") or "").strip()
-                sub = str(img_ref.get("subfolder") or "").strip()
-                ftype = str(img_ref.get("type") or "temp").strip()
-                resolved = server_routes.resolve_comfy_image_path(fname, sub, ftype)
-                if resolved is not None:
-                    with Image.open(resolved) as opened:
-                        pil_image = ImageOps.exif_transpose(opened).convert("RGB")
-                    image_path_str = str(resolved)
-                    image_info = {
-                        "filename": fname,
-                        "subfolder": sub,
-                        "type": ftype,
-                    }
-                    sub_q = f"&subfolder={quote(sub)}" if sub else ""
-                    image_url = (
-                        f"/view?filename={quote(fname)}{sub_q}&type={quote(ftype)}"
-                    )
-                    image_hash = server_routes.compute_image_hash(pil_image)
-                    cached_session = server_routes.find_session_by_hash_and_model(
-                        image_hash, model_key
-                    )
+        (
+            pil_image,
+            image_path_str,
+            image_info,
+            image_url,
+            image_hash,
+            cached_session,
+        ) = _resolve_source_image(image, state, model_key)
 
         if pil_image is None:
             empty_mask = torch.zeros((1, 64, 64), dtype=torch.float32)
@@ -381,159 +1259,58 @@ class WDTaggerCAMNode:
                 "result": ("", "", "", empty_mask, empty_img),
             }
 
-        # 2) Run or reuse inference
-        if cached_session is not None:
-            session_id = str(cached_session["session_id"])
-            result: tagger_engine.TaggingResult = cached_session["result"]
-        else:
-            if not tagger_engine.is_model_downloaded(model_key):
-                if auto_download:
-                    ok = tagger_engine.download_tagger_model(model_key)
-                    if not ok:
-                        raise RuntimeError(
-                            f"Download of WD Tagger model '{model_key}' did not complete."
-                        )
-                else:
-                    model_dir = tagger_engine.get_tagger_model_dir(model_key)
-                    raise FileNotFoundError(
-                        f"WD Tagger model '{model_key}' is not downloaded at {model_dir}. "
-                        "Download it from the WD Tagger CAM panel or enable auto_download."
-                    )
+        session_id, result = _run_or_reuse_inference(
+            pil_image,
+            model_key=model_key,
+            image_path_str=image_path_str,
+            image_info=image_info,
+            image_url=image_url,
+            image_hash=image_hash,
+            cached_session=cached_session,
+            auto_download=bool(auto_download),
+            keep_model_loaded=bool(keep_model_loaded),
+        )
 
-            result = tagger_engine.tag_image(pil_image, model_key=model_key)
-            session_id, _payload = server_routes.store_session(
-                result,
-                image_path=image_path_str,
-                image_info=image_info,
-                image_url=image_url,
-                image_hash=image_hash,
-            )
-            if not keep_model_loaded:
-                tagger_engine.unload_cached_model()
+        _same, unchecked_keys, pinned_keys = _extract_state_selections(state, image_hash)
+        ignored_keys = frozenset(_parse_tag_keys(ignore_tags))
+        filtered_pinned = tuple(k for k in pinned_keys if k not in ignored_keys)
 
-        # 3) Thresholding, exclusions, and interactive toggles
-        filtered = result.filtered_tags(
+        data = WDTaggerData(
+            result=result,
+            pil_image=pil_image,
+            session_id=session_id,
+            image_path=image_path_str,
+            image_info=image_info,
+            image_url=image_url,
+            image_hash=image_hash,
             general_threshold=float(general_threshold),
             character_threshold=float(character_threshold),
-            include_characters=bool(include_characters),
-        )
-
-        exclude_keys = _parse_csv_tag_keys(exclude_tags)
-        same_image_state = bool(
-            image_hash and str(state.get("image_hash") or "") == image_hash
-        )
-        unchecked_keys: set[str] = set()
-        if same_image_state and isinstance(state.get("unchecked_tags"), list):
-            for raw_item in state["unchecked_tags"]:
-                key = tagger_engine.normalize_tag_key(str(raw_item))
-                if key:
-                    unchecked_keys.add(key)
-
-        active_names: list[str] = []
-        inactive_names: list[str] = []
-        active_preds: list[tagger_engine.TagPrediction] = []
-
-        for pred in filtered:
-            fmt_name = pred.formatted_name(replace_underscores=bool(replace_underscores))
-            norm_raw = tagger_engine.normalize_tag_key(pred.raw_name)
-            norm_fmt = tagger_engine.normalize_tag_key(fmt_name)
-            if (
-                norm_raw in exclude_keys
-                or norm_fmt in exclude_keys
-                or norm_raw in unchecked_keys
-                or norm_fmt in unchecked_keys
-            ):
-                inactive_names.append(fmt_name)
-            else:
-                active_names.append(fmt_name)
-                active_preds.append(pred)
-
-        parts: list[str] = []
-        clean_prefix = str(prefix or "").strip()
-        clean_suffix = str(suffix or "").strip()
-        if clean_prefix:
-            parts.append(clean_prefix)
-        if active_names:
-            parts.append(", ".join(active_names))
-        if clean_suffix:
-            parts.append(clean_suffix)
-        active_tags_out = ", ".join(parts)
-        inactive_tags_out = ", ".join(inactive_names)
-        rating_out = result.ratings[0].raw_name if result.ratings else ""
-
-        # 4) Select CAM indices for mask and overlay_image
-        all_preds = result.all_predictions()
-        explicit_mask_keys = _parse_csv_tag_key_list(mask_tags)
-        pinned_keys: list[str] = []
-        if same_image_state and isinstance(state.get("pinned_tags"), list):
-            for item in state["pinned_tags"]:
-                key = tagger_engine.normalize_tag_key(str(item))
-                if key and key not in pinned_keys:
-                    pinned_keys.append(key)
-
-        if explicit_mask_keys:
-            mask_indices = _match_predictions_by_keys(all_preds, explicit_mask_keys)
-        elif pinned_keys:
-            mask_indices = _match_predictions_by_keys(all_preds, pinned_keys)
-        else:
-            ranked_active = sorted(
-                active_preds,
-                key=lambda p: (p.localization_score, p.score),
-                reverse=True,
-            )
-            mask_indices = [ranked_active[0].index] if ranked_active else []
-
-        if overlay_mode == "all_boxes":
-            ranked_active = sorted(
-                active_preds,
-                key=lambda p: (p.localization_score, p.score),
-                reverse=True,
-            )
-            overlay_indices = [p.index for p in ranked_active[:10]]
-        elif explicit_mask_keys or pinned_keys:
-            overlay_indices = list(mask_indices)
-        else:
-            ranked_active = sorted(
-                active_preds,
-                key=lambda p: (p.localization_score, p.score),
-                reverse=True,
-            )
-            overlay_indices = [p.index for p in ranked_active[:5]]
-
-        # 5) Render MASK (1, H, W) and overlay IMAGE (1, H, W, 3)
-        mask_np = tagger_engine.build_combined_mask(
-            result, mask_indices, threshold=float(mask_threshold)
-        )
-        mask_tensor = torch.from_numpy(mask_np).unsqueeze(0).to(torch.float32)
-
-        overlay_pil = tagger_engine.render_overlay_image(
-            pil_image,
-            result,
-            overlay_indices,
-            overlay_mode=str(overlay_mode or "both"),
-            opacity=float(overlay_opacity),
             replace_underscores=bool(replace_underscores),
+            include_characters=bool(include_characters),
+            ignored_tags=ignored_keys,
+            excluded_tags=frozenset(_parse_tag_keys(exclude_tags)),
+            unchecked_tags=unchecked_keys,
+            pinned_tags=filtered_pinned,
+            prefix=str(prefix or "").strip(),
+            suffix=str(suffix or "").strip(),
         )
-        overlay_tensor = _pil_to_tensor(overlay_pil)
+
+        eval_out = _evaluate_tagger_data(data)
+        mask_tensor, overlay_tensor = _render_mask_and_overlay(
+            data,
+            overlay_mode=overlay_mode,
+            overlay_opacity=overlay_opacity,
+            mask_tags=mask_tags,
+            mask_threshold=mask_threshold,
+        )
+        ui_payload = _build_ui_payload(data, eval_out["rating"])
 
         return {
-            "ui": {
-                "wd_tagger_cam": [
-                    {
-                        "session_id": session_id,
-                        "image_url": image_url,
-                        "image_info": image_info,
-                        "image_hash": image_hash,
-                        "model_key": result.model_key,
-                        "elapsed_ms": round(float(result.elapsed_ms), 1),
-                        "top_rating": rating_out,
-                    }
-                ]
-            },
+            "ui": {"wd_tagger_cam": [ui_payload]},
             "result": (
-                active_tags_out,
-                inactive_tags_out,
-                rating_out,
+                eval_out["active_tags"],
+                eval_out["inactive_tags"],
+                eval_out["rating"],
                 mask_tensor,
                 overlay_tensor,
             ),

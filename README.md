@@ -20,6 +20,11 @@ An interactive **WD Tagger v3** custom node for **ComfyUI** featuring pure-PyTor
   - **Point Inspection**: Hover or click anywhere on the image inside the Inspector modal to see which tags activate at that exact point (with reticle + floating HUD).
   - **Interactive Tag Curation**: Filter by search or category (`All`, `General`, `Character`, `Most localized`), toggle tags on/off, pin/unpin regions (`●`/`○`), copy tags, or export `.txt`.
   - **In-UI Model Downloader**: Download models directly to `ComfyUI/models/taggers/<model_key>/` with resume support and progress bar.
+- **Modular Nodes + All-in-One Node**:
+  - Use the 4 lightweight modular nodes connected via `WD_TAGGER_DATA` (`WD Tagger` → `WD Tagger Filter` → `WD Tagger CAM Inspector` → `WD Tagger CAM Mask & Overlay`), or keep using the all-in-one `WD Tagger CAM` node.
+- **Ignore vs. Exclude Tags**:
+  - `ignore_tags` (multiline, comma- or newline-separated): completely drops matching tags from `active_tags`, `inactive_tags`, UI tag pills/list/point-inspection, and CAM mask/overlay selection.
+  - `exclude_tags`: moves matching tags from `active_tags` into `inactive_tags` (useful for negative prompts).
 - **Pipeline Outputs**:
   - `active_tags` (`STRING`): Enabled tags above thresholds, optionally wrapped with `prefix` and `suffix`.
   - `inactive_tags` (`STRING`): Excluded or unchecked tags (useful for negative prompts).
@@ -52,7 +57,22 @@ ComfyUI/models/taggers/
 
 You can download models directly from the **WD Tagger CAM Inspector** modal or let `auto_download = True` fetch them on first execution.
 
-## Node Inputs & Outputs (`WD Tagger CAM`)
+## Modular Nodes Workflow
+
+If you prefer smaller, single-purpose nodes instead of the large all-in-one `WD Tagger CAM` node, wire the modular nodes together using the `WD_TAGGER_DATA` socket (inference runs once and is shared downstream):
+
+```text
+IMAGE ─► [WD Tagger] ──(WD_TAGGER_DATA)──► [WD Tagger Filter] ──(WD_TAGGER_DATA)──► [WD Tagger CAM Inspector] ──(WD_TAGGER_DATA)──► [WD Tagger CAM Mask & Overlay]
+```
+
+| Node | Purpose | Key Inputs | Outputs |
+| :--- | :--- | :--- | :--- |
+| **WD Tagger** (`WDTaggerAnalyze`) | Runs WD Tagger v3 inference & CAM extraction | `image`, `model`, thresholds, `replace_underscores`, `include_characters`, `ignore_tags` | `tagger_data` (`WD_TAGGER_DATA`), `tags`, `rating` |
+| **WD Tagger Filter** (`WDTaggerFilter`) | Applies ignore/exclude lists, affixes, or threshold overrides | `tagger_data`, `ignore_tags`, `exclude_tags`, `prefix`, `suffix`, optional threshold overrides | `tagger_data`, `active_tags`, `inactive_tags` |
+| **WD Tagger CAM Inspector** (`WDTaggerCAMInspector`) | Interactive CAM preview, fullscreen modal, point inspection, and tag toggles/pins (works connected or standalone) | `overlay_mode`, `overlay_opacity`, `tagger_state`, optional `tagger_data` | `tagger_data`, `active_tags`, `inactive_tags`, `pinned_tags` |
+| **WD Tagger CAM Mask & Overlay** (`WDTaggerCAMMaskOverlay`) | Renders spatial CAM mask and overlay image | `tagger_data`, `overlay_mode`, `overlay_opacity`, `mask_tags`, `mask_threshold` | `mask` (`MASK`), `overlay_image` (`IMAGE`) |
+
+## Node Inputs & Outputs (`WD Tagger CAM` All-in-One)
 
 | Input | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
@@ -67,11 +87,12 @@ You can download models directly from the **WD Tagger CAM Inspector** modal or l
 | `image` | `IMAGE` | No | Optional upstream image (overrides uploaded/pasted image when connected) |
 | `prefix` | `STRING` | No | Optional text prepended to `active_tags` |
 | `suffix` | `STRING` | No | Optional text appended to `active_tags` |
-| `exclude_tags` | `STRING` | No | Comma-separated tags to exclude into `inactive_tags` |
-| `mask_tags` | `STRING` | No | Comma-separated tag names used to build `mask` (defaults to pinned tags or top localized tag) |
+| `exclude_tags` | `STRING` | No | Comma- or newline-separated tags to exclude into `inactive_tags` |
+| `mask_tags` | `STRING` | No | Comma- or newline-separated tag names used to build `mask` (defaults to pinned tags or top localized tag) |
 | `mask_threshold` | `FLOAT` | No *(advanced)* | Binarization threshold for `mask` (`0.0` keeps soft CAM weights) |
 | `auto_download` | `BOOLEAN` | No *(advanced)* | Automatically download missing weights on node execution |
 | `keep_model_loaded` | `BOOLEAN` | No *(advanced)* | Keep model cached in memory between executions |
+| `ignore_tags` | `STRING` | No *(multiline)* | Comma- or newline-separated tags completely ignored from `active_tags`, `inactive_tags`, UI, and CAM outputs |
 
 ## License
 

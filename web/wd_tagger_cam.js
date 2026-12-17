@@ -7,6 +7,7 @@ import {
   formatTagName,
   normalizeTagKey,
   paintTaggerCanvas,
+  parseTagKeySet,
   queryTagsAtPoint,
   strengthTierForScore,
   unpadCamToImageAspect,
@@ -17,6 +18,7 @@ const CSS_URL = new URL("./wd_tagger_cam.css", import.meta.url).href;
 const MIN_WIDGET_HEIGHT = 310;
 const GENERAL_CATEGORIES = new Set([0]);
 const CHARACTER_CATEGORIES = new Set([4]);
+const WIDGET_NODE_NAMES = new Set(["WDTaggerCAM", "WDTaggerCAMInspector"]);
 
 let modalUidCounter = 0;
 const ACTIVE_CONTROLLERS = new Set();
@@ -111,6 +113,8 @@ function createWDTaggerCAMController(node, inputName) {
     inlineOverlayCache: { key: "", canvases: [] },
     modalOverlayCache: { key: "", canvases: [] },
     syncingWidgets: false,
+    upstreamParams: {},
+    upstreamIgnoredTags: new Set(),
     modalEls: null,
     destroyed: false,
   };
@@ -121,12 +125,22 @@ function createWDTaggerCAMController(node, inputName) {
 
   function getParam(name, fallback) {
     const w = getNodeWidget(name);
-    return w !== undefined && w !== null && w.value !== undefined ? w.value : fallback;
+    if (w !== undefined && w !== null && w.value !== undefined) {
+      return w.value;
+    }
+    if (Object.prototype.hasOwnProperty.call(state.upstreamParams, name)) {
+      return state.upstreamParams[name];
+    }
+    return fallback;
   }
 
   function setParam(name, value) {
     const w = getNodeWidget(name);
-    if (!w || w.value === value) {
+    if (!w) {
+      state.upstreamParams[name] = value;
+      return;
+    }
+    if (w.value === value) {
       return;
     }
     state.syncingWidgets = true;
@@ -153,21 +167,32 @@ function createWDTaggerCAMController(node, inputName) {
       "include_characters",
       "overlay_mode",
       "overlay_opacity",
+      "ignore_tags",
     ];
     for (const name of watched) {
       const w = getNodeWidget(name);
-      if (!w || w._wdtHooked) {
+      if (!w) {
         continue;
       }
-      w._wdtHooked = true;
-      const origCb = w.callback;
-      w.callback = function (...args) {
-        const ret = origCb ? origCb.apply(this, args) : undefined;
-        if (!state.syncingWidgets) {
-          onExternalParamChanged();
-        }
-        return ret;
-      };
+      if (!w._wdtHooked) {
+        w._wdtHooked = true;
+        const origCb = w.callback;
+        w.callback = function (...args) {
+          const ret = origCb ? origCb.apply(this, args) : undefined;
+          if (!state.syncingWidgets) {
+            onExternalParamChanged();
+          }
+          return ret;
+        };
+      }
+      if (name === "ignore_tags" && w.inputEl && !w.inputEl._wdtInputHooked) {
+        w.inputEl._wdtInputHooked = true;
+        w.inputEl.addEventListener("input", () => {
+          if (!state.syncingWidgets) {
+            onExternalParamChanged();
+          }
+        });
+      }
     }
   }
 
@@ -178,6 +203,8 @@ function createWDTaggerCAMController(node, inputName) {
       image_hash: state.imageHash,
       unchecked_tags: Array.from(state.uncheckedTags),
       pinned_tags: state.pinnedTags,
+      upstream_ignored_tags: Array.from(state.upstreamIgnoredTags),
+      upstream_params: state.upstreamParams,
     });
   }
 
@@ -186,21 +213,61 @@ function createWDTaggerCAMController(node, inputName) {
     app?.graph?.setDirtyCanvas?.(true, false);
   }
 
+  function getIgnoredTagKeys() {
+    const merged = parseTagKeySet(getParam("ignore_tags", ""));
+    for (const key of state.upstreamIgnoredTags) {
+      merged.add(key);
+    }
+    return merged;
+  }
+
+  function isTagIgnored(tag, ignoredKeys = getIgnoredTagKeys()) {
+    if (!tag || ignoredKeys.size === 0) {
+      return false;
+    }
+    const rawKey = normalizeTagKey(tag.raw_name);
+    if (rawKey && ignoredKeys.has(rawKey)) {
+      return true;
+    }
+    const fmtKey = normalizeTagKey(formatTagName(tag.raw_name, true));
+    return Boolean(fmtKey && ignoredKeys.has(fmtKey));
+  }
+
+  function matchesThresholds(t) {
+    const genThresh = Number(getParam("general_threshold", 0.35));
+    const charThresh = Number(getParam("character_threshold", 0.85));
+    const includeChars = Boolean(getParam("include_characters", true));
+    if (CHARACTER_CATEGORIES.has(t.category)) {
+      return includeChars && t.score >= charThresh;
+    }
+    return t.score >= genThresh;
+  }
+
   function getActivePredictions() {
     const res = state.result;
     if (!res || !Array.isArray(res.tags)) {
       return [];
     }
-    const genThresh = Number(getParam("general_threshold", 0.35));
-    const charThresh = Number(getParam("character_threshold", 0.85));
-    const includeChars = Boolean(getParam("include_characters", true));
+    const ignoredKeys = getIgnoredTagKeys();
+    return res.tags.filter((t) => matchesThresholds(t) && !isTagIgnored(t, ignoredKeys));
+  }
 
-    return res.tags.filter((t) => {
-      if (CHARACTER_CATEGORIES.has(t.category)) {
-        return includeChars && t.score >= charThresh;
+  function countIgnoredAboveThreshold() {
+    const res = state.result;
+    if (!res || !Array.isArray(res.tags)) {
+      return 0;
+    }
+    const ignoredKeys = getIgnoredTagKeys();
+    if (ignoredKeys.size === 0) {
+      return 0;
+    }
+    let count = 0;
+    for (const t of res.tags) {
+      if (matchesThresholds(t) && isTagIgnored(t, ignoredKeys)) {
+        count += 1;
       }
-      return t.score >= genThresh;
-    });
+    }
+    return count;
   }
 
   function getCamForTag(tag) {
@@ -272,14 +339,15 @@ function createWDTaggerCAMController(node, inputName) {
       }
       return {
         overlays,
-        cacheKey: `all_boxes:${opacity.toFixed(2)}:${overlays.length}`,
+        cacheKey: `all_boxes:${opacity.toFixed(2)}:${overlays.map((o) => o.label).join(",")}`,
       };
     }
 
+    const ignoredKeys = getIgnoredTagKeys();
     const orderedIds = [];
     for (const normKey of state.pinnedTags) {
       const pred = findTagByNormKey(normKey);
-      if (pred && !orderedIds.includes(pred.index)) {
+      if (pred && !isTagIgnored(pred, ignoredKeys) && !orderedIds.includes(pred.index)) {
         orderedIds.push(pred.index);
       }
     }
@@ -287,7 +355,10 @@ function createWDTaggerCAMController(node, inputName) {
       state.hoveredIndex !== null &&
       !orderedIds.includes(state.hoveredIndex)
     ) {
-      orderedIds.push(state.hoveredIndex);
+      const hoveredPred = res.tags.find((t) => t.index === state.hoveredIndex);
+      if (hoveredPred && !isTagIgnored(hoveredPred, ignoredKeys)) {
+        orderedIds.push(state.hoveredIndex);
+      }
     }
 
     const overlays = [];
@@ -627,13 +698,6 @@ function createWDTaggerCAMController(node, inputName) {
   btnInlineAnalyze.title = "Run WD Tagger v3 & extract spatial CAM maps";
   btnInlineAnalyze.addEventListener("click", () => runAnalyze());
 
-  const btnInspectModal = document.createElement("button");
-  btnInspectModal.type = "button";
-  btnInspectModal.className = "wdt-btn wdt-btn-accent";
-  btnInspectModal.textContent = "Inspect CAM";
-  btnInspectModal.title = "Open full interactive CAM inspector modal";
-  btnInspectModal.addEventListener("click", () => openModal());
-
   const inlineStatusEl = document.createElement("span");
   inlineStatusEl.className = "wdt-inline-status";
   inlineStatusEl.textContent = "No image";
@@ -642,7 +706,6 @@ function createWDTaggerCAMController(node, inputName) {
     btnInlineUpload,
     btnInlinePaste,
     btnInlineAnalyze,
-    btnInspectModal,
     inlineStatusEl,
   );
   root.appendChild(inlineBar);
@@ -657,16 +720,18 @@ function createWDTaggerCAMController(node, inputName) {
   inlineProgressWrap.appendChild(inlineProgressTrack);
   root.appendChild(inlineProgressWrap);
 
-  const inlineCanvasWrap = document.createElement("div");
+  const inlineCanvasWrap = document.createElement("button");
+  inlineCanvasWrap.type = "button";
   inlineCanvasWrap.className = "wdt-inline-canvas-wrap";
+  inlineCanvasWrap.setAttribute("aria-label", "Open CAM Inspector");
+  inlineCanvasWrap.title = "Click to open CAM Inspector, or drag & drop an image";
   const inlineCanvas = document.createElement("canvas");
   inlineCanvas.className = "wdt-canvas";
-  inlineCanvas.title = "Drag & drop an image, or double-click to open CAM Inspector";
   inlineCanvasWrap.appendChild(inlineCanvas);
   root.appendChild(inlineCanvasWrap);
 
   wireDropTarget(inlineCanvasWrap, uploadImageFile);
-  inlineCanvas.addEventListener("dblclick", () => openModal());
+  inlineCanvasWrap.addEventListener("click", () => openModal());
 
   const inlineMeta = document.createElement("div");
   inlineMeta.className = "wdt-inline-meta";
@@ -867,10 +932,19 @@ function createWDTaggerCAMController(node, inputName) {
     const enabledCount = active.filter(
       (p) => !state.uncheckedTags.has(normalizeTagKey(p.raw_name)),
     ).length;
-    const pinCount = state.pinnedTags.length;
-    inlineCountEl.textContent = pinCount > 0
-      ? `${enabledCount}/${active.length} tags · ${pinCount} pinned`
-      : `${enabledCount}/${active.length} tags`;
+    const pinCount = state.pinnedTags.filter((key) => {
+      const pred = findTagByNormKey(key);
+      return !pred || !isTagIgnored(pred);
+    }).length;
+    const ignoredCount = countIgnoredAboveThreshold();
+    const parts = [`${enabledCount}/${active.length} tags`];
+    if (pinCount > 0) {
+      parts.push(`${pinCount} pinned`);
+    }
+    if (ignoredCount > 0) {
+      parts.push(`${ignoredCount} ignored`);
+    }
+    inlineCountEl.textContent = parts.join(" · ");
     renderPillsInto(inlinePillsEl);
   }
 
@@ -905,7 +979,7 @@ function createWDTaggerCAMController(node, inputName) {
       lockedPoint: state.lockedPoint,
       pointHits: state.pointHits,
       emptyText: compact
-        ? "Drop an image here\nor click Upload / Paste"
+        ? "Drop an image here\nor click to open Inspector"
         : "Drop an image here\nor click Open Image… / Paste (Ctrl+V)",
     });
   }
@@ -1056,7 +1130,9 @@ function createWDTaggerCAMController(node, inputName) {
     }
 
     listEl.appendChild(frag);
-    m.lblTagCount.textContent = `${shown} tags`;
+    const ignoredCount = countIgnoredAboveThreshold();
+    m.lblTagCount.textContent =
+      ignoredCount > 0 ? `${shown} tags · ${ignoredCount} ignored` : `${shown} tags`;
   }
 
   function refreshModalUI() {
@@ -1777,6 +1853,15 @@ function createWDTaggerCAMController(node, inputName) {
       state.pinnedTags = Array.isArray(parsed.pinned_tags)
         ? parsed.pinned_tags.map((t) => normalizeTagKey(t)).filter(Boolean)
         : [];
+      state.upstreamIgnoredTags = new Set(
+        Array.isArray(parsed.upstream_ignored_tags)
+          ? parsed.upstream_ignored_tags.map((t) => normalizeTagKey(t)).filter(Boolean)
+          : [],
+      );
+      state.upstreamParams =
+        parsed.upstream_params && typeof parsed.upstream_params === "object"
+          ? { ...parsed.upstream_params }
+          : {};
 
       if (state.imageUrl) {
         loadPreviewImage(state.imageUrl);
@@ -1802,6 +1887,28 @@ function createWDTaggerCAMController(node, inputName) {
       if (!info || info.empty) {
         return;
       }
+      const nextUpstream = {};
+      if (typeof info.model_key === "string" && info.model_key) {
+        nextUpstream.model = info.model_key;
+      }
+      if (typeof info.general_threshold === "number") {
+        nextUpstream.general_threshold = info.general_threshold;
+      }
+      if (typeof info.character_threshold === "number") {
+        nextUpstream.character_threshold = info.character_threshold;
+      }
+      if (typeof info.replace_underscores === "boolean") {
+        nextUpstream.replace_underscores = info.replace_underscores;
+      }
+      if (typeof info.include_characters === "boolean") {
+        nextUpstream.include_characters = info.include_characters;
+      }
+      state.upstreamParams = nextUpstream;
+      state.upstreamIgnoredTags = new Set(
+        Array.isArray(info.ignored_tags)
+          ? info.ignored_tags.map((t) => normalizeTagKey(t)).filter(Boolean)
+          : [],
+      );
       if (info.image_info && info.image_info.filename) {
         state.image = info.image_info;
       }
@@ -1809,8 +1916,12 @@ function createWDTaggerCAMController(node, inputName) {
         state.imageUrl = info.image_url;
         loadPreviewImage(info.image_url);
       }
-      if (info.session_id) {
+      if (info.session_id && (info.session_id !== state.sessionId || !state.result)) {
         fetchSession(info.session_id);
+      } else {
+        state.inlineOverlayCache = { key: "", canvases: [] };
+        state.modalOverlayCache = { key: "", canvases: [] };
+        refreshAllUI();
       }
     },
     onDownloadProgress(snap) {
@@ -1867,7 +1978,7 @@ app.registerExtension({
   },
 
   beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData?.name !== "WDTaggerCAM") {
+    if (!WIDGET_NODE_NAMES.has(nodeData?.name)) {
       return;
     }
     const origExecuted = nodeType.prototype.onExecuted;
