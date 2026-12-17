@@ -47,6 +47,8 @@ GROUP_PRIORITY_SPEC: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tag_group:sex_acts",
             "tag_group:simulated_sex_acts",
             "tag_group:bdsm_and_torture",
+            "tag_group:covering",
+            "tag_group:nudity",
             "tag_group:verbs_and_gerunds",
         ),
     ),
@@ -68,8 +70,6 @@ GROUP_PRIORITY_SPEC: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tag_group:sexual_attire",
             "tag_group:cultural_clothing",
             "tag_group:fashion_style",
-            "tag_group:covering",
-            "tag_group:nudity",
             "tag_group:mask",
             "tag_group:embellishment",
             "tag_group:neck_and_neckwear",
@@ -174,6 +174,46 @@ ANATOMICAL_NECK_TERMS: frozenset[str] = frozenset(
         "bite_mark_on_neck",
         "kiss_on_neck",
     }
+)
+
+CHARACTER_COUNT_EXCLUDED_TERMS: frozenset[str] = frozenset({"penis", "pussy"})
+
+NUDITY_GARMENT_TERMS: frozenset[str] = frozenset(
+    {
+        "naked_apron",
+        "naked_cape",
+        "naked_cloak",
+        "naked_coat",
+        "naked_hoodie",
+        "naked_jacket",
+        "naked_kimono",
+        "naked_overalls",
+        "naked_ribbon",
+        "naked_scarf",
+        "naked_sheet",
+        "naked_shirt",
+        "naked_sweater",
+        "naked_tabard",
+        "naked_towel",
+        "nearly_naked_apron",
+    }
+)
+
+APPEARANCE_WIKI_PAGES_TO_PRUNE: tuple[str, ...] = (
+    "tag_group:hands",
+    "tag_group:breasts_tags",
+    "tag_group:ass",
+    "tag_group:shoulders",
+    "tag_group:eyes_tags",
+    "tag_group:penis",
+    "tag_group:pussy",
+)
+
+POSE_ACTION_PREFIXES: tuple[str, ...] = (
+    "hand_on_",
+    "hands_on_",
+    "grabbing_",
+    "looking_at_",
 )
 
 
@@ -297,6 +337,18 @@ def build_taxonomy(csv_path: Path, out_path: Path) -> dict[str, list[str]]:
 
     if "tag_group:neck_and_neckwear" in page_tags:
         page_tags["tag_group:neck_and_neckwear"] -= ANATOMICAL_NECK_TERMS
+
+    if "tag_group:character_count" in page_tags:
+        page_tags["tag_group:character_count"] -= CHARACTER_COUNT_EXCLUDED_TERMS
+
+    if "tag_group:nudity" in page_tags:
+        page_tags["tag_group:nudity"] -= NUDITY_GARMENT_TERMS
+
+    for app_page in APPEARANCE_WIKI_PAGES_TO_PRUNE:
+        if app_page in page_tags:
+            page_tags[app_page] = {
+                t for t in page_tags[app_page] if not t.startswith(POSE_ACTION_PREFIXES)
+            }
 
     # Also remove general posture/gaze tags from face_tags if they belong to pose or camera
     # (CURATED_TAG_OVERRIDES handles high-frequency ones cleanly.)

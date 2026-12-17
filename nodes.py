@@ -849,7 +849,7 @@ class WDTaggerCategorySplitNode:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Include posture, gesture, and action tags (sitting, standing, holding, etc.) in selected_tags.",
+                        "tooltip": "Include posture, gesture, action, undressing, and intimate exposure tags (sitting, standing, undressing, clothes_lift, nipples, etc.) in selected_tags.",
                     },
                 ),
                 "include_clothing": (
@@ -968,7 +968,7 @@ class WDTaggerCategorySplitNode:
         "Subject & count tags (1girl, solo, 1boy, etc.).",
         "Physical appearance tags (hair, eyes, body, animal features, etc.).",
         "Facial expression & gaze tags (smile, blush, looking_at_viewer, etc.).",
-        "Posture, gesture, and action tags (sitting, standing, holding, etc.).",
+        "Posture, gesture, action, undressing, and intimate exposure tags (sitting, standing, undressing, clothes_lift, nipples, etc.).",
         "Clothing, headwear, footwear, and accessory tags.",
         "Camera framing, angle, and depth tags (upper_body, cowboy_shot, from_behind, etc.).",
         "Background, location, scenery, and lighting tags.",
