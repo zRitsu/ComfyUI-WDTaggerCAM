@@ -1,0 +1,2 @@
+# Zero extra pip dependencies required beyond ComfyUI's built-in Python stack
+# (uses torch, safetensors, numpy, pillow, scipy already bundled with ComfyUI).

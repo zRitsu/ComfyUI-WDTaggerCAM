@@ -1,0 +1,80 @@
+# ComfyUI-WDTaggerCAM
+
+An interactive **WD Tagger v3** custom node for **ComfyUI** featuring pure-PyTorch inference (no `timm` or `onnxruntime` required), **spatial Class Activation Maps (CAM)**, connected bounding-box region extraction, **point-in-image tag inspection**, interactive tag curation, and spatial `MASK` + `IMAGE` overlay outputs.
+
+## Screenshots
+
+| Inline `WD Tagger CAM` Node | Fullscreen CAM Inspector (`Region + Box`) | Point Inspection HUD & Thermal Heatmap |
+| :---: | :---: | :---: |
+| ![Inline WD Tagger CAM Node](docs/screenshots/wd-tagger-node.png) | ![Fullscreen CAM Inspector with pinned regions](docs/screenshots/inspector-regions.png) | ![Point-in-image inspection HUD with thermal heatmap](docs/screenshots/inspector-point-hud.png) |
+
+## Features
+
+- **Zero Extra Dependencies**: Runs directly on ComfyUI's bundled `torch`, `safetensors`, `numpy`, `Pillow`, and `scipy`.
+- **Two Supported Backbones**:
+  - `wd-convnext-tagger-v3` (`SmilingWolf/wd-convnext-tagger-v3`) - best spatial localization.
+  - `wd-vit-tagger-v3` (`SmilingWolf/wd-vit-tagger-v3`) - 28×28 patch grid.
+- **Interactive Node Widget & Fullscreen CAM Inspector**:
+  - Upload, drag-and-drop, or paste (`Ctrl+V`) images directly inside the node or connect an upstream `IMAGE`.
+  - **Spatial Overlays**: `both` (region tint + contour + box), `tint`, `boxes`, `heatmap_box` (thermal Turbo colormap + box), `heatmap`, `all_boxes` (top 10 localized regions), or `none`.
+  - **Point Inspection**: Hover or click anywhere on the image inside the Inspector modal to see which tags activate at that exact point (with reticle + floating HUD).
+  - **Interactive Tag Curation**: Filter by search or category (`All`, `General`, `Character`, `Most localized`), toggle tags on/off, pin/unpin regions (`●`/`○`), copy tags, or export `.txt`.
+  - **In-UI Model Downloader**: Download models directly to `ComfyUI/models/taggers/<model_key>/` with resume support and progress bar.
+- **Pipeline Outputs**:
+  - `active_tags` (`STRING`): Enabled tags above thresholds, optionally wrapped with `prefix` and `suffix`.
+  - `inactive_tags` (`STRING`): Excluded or unchecked tags (useful for negative prompts).
+  - `rating` (`STRING`): Top predicted rating (`general`, `sensitive`, `questionable`, or `explicit`).
+  - `mask` (`MASK`): Combined spatial CAM mask for `mask_tags`, pinned tags, or the top localized active tag.
+  - `overlay_image` (`IMAGE`): Input image composited with spatial CAM overlays, bounding boxes, and pill labels.
+
+## Installation
+
+1. Clone or place this folder inside `ComfyUI/custom_nodes/ComfyUI-WDTaggerCAM`.
+2. Restart ComfyUI and refresh your browser (`Ctrl + Shift + R`).
+
+No extra `pip install` step is needed.
+
+## Model Directory
+
+Models are stored in:
+
+```text
+ComfyUI/models/taggers/
+├── wd-convnext-tagger-v3/
+│   ├── config.json
+│   ├── selected_tags.csv
+│   └── model.safetensors
+└── wd-vit-tagger-v3/
+    ├── config.json
+    ├── selected_tags.csv
+    └── model.safetensors
+```
+
+You can download models directly from the **WD Tagger CAM Inspector** modal or let `auto_download = True` fetch them on first execution.
+
+## Node Inputs & Outputs (`WD Tagger CAM`)
+
+| Input | Type | Required | Description |
+| :--- | :--- | :---: | :--- |
+| `model` | `COMBO` | Yes | `wd-convnext-tagger-v3` or `wd-vit-tagger-v3` |
+| `general_threshold` | `FLOAT` | Yes | Confidence threshold for general tags (`0.10–0.95`, default `0.35`) |
+| `character_threshold` | `FLOAT` | Yes | Confidence threshold for character tags (`0.10–0.98`, default `0.85`) |
+| `replace_underscores` | `BOOLEAN` | Yes | Convert `_` to spaces while preserving kaomoji |
+| `include_characters` | `BOOLEAN` | Yes | Include character tags in outputs |
+| `overlay_mode` | `COMBO` | Yes | Spatial overlay mode (`both`, `tint`, `boxes`, `heatmap_box`, `heatmap`, `all_boxes`, `none`) |
+| `overlay_opacity` | `FLOAT` | Yes | Opacity of region tints and thermal heatmaps (`0.05–1.0`) |
+| `tagger_state` | `STRING` | Yes | Interactive widget state JSON |
+| `image` | `IMAGE` | No | Optional upstream image (overrides uploaded/pasted image when connected) |
+| `prefix` | `STRING` | No | Optional text prepended to `active_tags` |
+| `suffix` | `STRING` | No | Optional text appended to `active_tags` |
+| `exclude_tags` | `STRING` | No | Comma-separated tags to exclude into `inactive_tags` |
+| `mask_tags` | `STRING` | No | Comma-separated tag names used to build `mask` (defaults to pinned tags or top localized tag) |
+| `mask_threshold` | `FLOAT` | No *(advanced)* | Binarization threshold for `mask` (`0.0` keeps soft CAM weights) |
+| `auto_download` | `BOOLEAN` | No *(advanced)* | Automatically download missing weights on node execution |
+| `keep_model_loaded` | `BOOLEAN` | No *(advanced)* | Keep model cached in memory between executions |
+
+## License
+
+`ComfyUI-WDTaggerCAM` is licensed under the **GNU General Public License v3.0** - see [LICENSE](LICENSE) for full terms.
+
+Downloaded WD Tagger v3 model weights (`SmilingWolf/wd-convnext-tagger-v3` and `SmilingWolf/wd-vit-tagger-v3`) remain subject to their respective upstream licenses (Apache-2.0).
